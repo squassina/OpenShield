@@ -20,6 +20,7 @@ import type {
   SimulatedRole,
 } from './src/types/openshield.ts';
 import { AuthService } from './server/auth.ts';
+import { OpenShieldError } from './server/errors.ts';
 import { HostMetricsCollector } from './server/hostMetrics.ts';
 import { OpenShieldStore } from './server/openshieldStore.ts';
 import { hasValidIngestToken, isAllowedOrigin, isIngestTokenConfigured } from './server/requestGuards.ts';
@@ -31,6 +32,15 @@ const app = express();
 const store = new OpenShieldStore();
 const authService = new AuthService(store.getPersistence());
 const hostMetrics = new HostMetricsCollector(store.getPersistence().getDbFilePath());
+
+/** Replies with the error's own status and code, or with the route's fallback for other errors. */
+function sendError(res: express.Response, err: unknown, fallbackStatus: number, fallbackMessage: string): void {
+  if (err instanceof OpenShieldError) {
+    res.status(err.status).json({ error: err.message, code: err.code, blockIds: err.blockIds });
+    return;
+  }
+  res.status(fallbackStatus).json({ error: err instanceof Error ? err.message : fallbackMessage });
+}
 
 function isSecureRequest(req: express.Request): boolean {
   return req.secure || req.headers['x-forwarded-proto'] === 'https';
@@ -741,7 +751,16 @@ app.post('/api/v1/actions/:id/rollback', async (req, res) => {
     const state = await store.rollbackExecution(req.params.id);
     res.json(state);
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Falha ao executar rollback.' });
+    sendError(res, err, 403, 'Falha ao executar rollback.');
+  }
+});
+
+app.post('/api/v1/actions/:id/close', (req, res) => {
+  try {
+    const { confirmManualCleanup } = (req.body ?? {}) as { confirmManualCleanup?: unknown };
+    res.json(store.closeExecutionManually(req.params.id, confirmManualCleanup === true));
+  } catch (err) {
+    sendError(res, err, 403, 'Falha ao encerrar bloqueio.');
   }
 });
 

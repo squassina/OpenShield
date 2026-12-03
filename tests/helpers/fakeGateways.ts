@@ -27,11 +27,13 @@ export class FakeGateway {
   mode: FakeMode = 'online';
   calls: FakeCall[] = [];
   /** Replaces the reply of matching requests, for HTTP errors and malformed data. */
-  override?: (path: string) => { status?: number; json?: unknown } | undefined;
+  override?: (path: string, method: string, body: any) => { status?: number; json?: unknown } | undefined;
 
   /** OpenWrt: `null` means that the `inet openshield` table does not exist. */
   nftRules: Array<{ chain: string; handle: number; ip: string; comment: string }> | null = null;
   uciSections = new Set<string>();
+  /** Saved rules that the running OpenWrt firewall has loaded. */
+  fw4Sections = new Set<string>();
   /** OPNsense alias `openshield_blocked`. */
   alias = new Set<string>();
   /** Pi-hole exact rules by `deny/<domain>` or `allow/<domain>`. */
@@ -59,7 +61,7 @@ export class FakeGateway {
     this.calls.push(call);
     if (this.mode === 'offline') throw new TypeError('fetch failed');
 
-    const forced = this.override?.(path);
+    const forced = this.override?.(path, method, body);
     const reply: Reply = forced ?? this[this.kind](method, url, body);
     call.write = reply.write ?? false;
     if (call.write && this.mode === 'timeout_after_apply') throw timeout();
@@ -72,6 +74,7 @@ export class FakeGateway {
     const [, object, action, args] = body.params;
     const ok = (data: unknown, write = false): Reply => ({ json: { result: [0, data] }, write });
     if (object === 'session' && action === 'login') return ok({ ubus_rpc_session: 'fake-session' });
+    if (object === 'system' || object === 'network.interface') return ok({});
     if (object !== 'file' || action !== 'exec') return { json: { result: [3] } };
 
     const params: string[] = args.params;
@@ -82,6 +85,10 @@ export class FakeGateway {
       if (text === 'add table inet openshield') {
         this.nftRules ??= [];
         return ok({ code: 0 }, true);
+      }
+      if (text === 'list table inet fw4') {
+        const rules = [...this.fw4Sections].map((name) => `    counter drop comment "!fw4: ${name}"\n`);
+        return ok({ code: 0, stdout: `table inet fw4 {\n${rules.join('')}}\n` });
       }
       if (!this.nftRules) return ok(missing);
       if (text === '-a list table inet openshield') {
@@ -111,6 +118,7 @@ export class FakeGateway {
     }
 
     if (args.command === 'uci') {
+      const notFound = { code: 1, stderr: 'uci: Entry not found\n' };
       const [action, target = ''] = params.filter((param) => !param.startsWith('-'));
       const section = target.split(/[.=]/)[1];
       if (action === 'set') {
@@ -118,13 +126,16 @@ export class FakeGateway {
         return ok({ code: 0 }, true);
       }
       if (action === 'commit') return ok({ code: 0 }, true);
-      if (action === 'delete') return this.uciSections.delete(section) ? ok({ code: 0 }, true) : ok({ code: 1 });
+      if (action === 'delete') return this.uciSections.delete(section) ? ok({ code: 0 }, true) : ok(notFound);
       if (action === 'get' || action === 'show') {
-        return this.uciSections.has(section) ? ok({ code: 0, stdout: `${target}=rule\n` }) : ok({ code: 1 });
+        return this.uciSections.has(section) ? ok({ code: 0, stdout: `${target}=rule\n` }) : ok(notFound);
       }
     }
 
-    if (args.command === '/etc/init.d/firewall') return ok({ code: 0 });
+    if (args.command === '/etc/init.d/firewall') {
+      this.fw4Sections = new Set(this.uciSections);
+      return ok({ code: 0 }, true);
+    }
     throw new Error(`Fake OpenWrt does not support: ${args.command} ${text}`);
   }
 

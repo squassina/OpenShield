@@ -27,9 +27,9 @@ O painel web (React + Vite + Tailwind CSS) se comunica com um BFF local em Node.
   - **Pequeno Escritório**: Simulação de RBAC (`Administrador`, `Operador`, `Auditor` somente leitura) e suporte multi-site configurável.
 - **Postura de Segurança L0–L3 e Kill Switch**:
   - Padrão **L0 (Observar)**: apenas observação e simulação (*dry-run*).
-  - Níveis **L1/L2**: ações limitadas com **TTL** (expiração automática) e **rollback** verificável.
+  - Níveis **L1/L2**: ações limitadas com **TTL** (expiração automática) e **rollback** verificável. Veja [Remoção de bloqueios temporários](#remoção-de-bloqueios-temporários).
   - **L3**: exige aprovação humana explícita do perfil Administrador.
-  - **Parada de Emergência (Kill Switch)**: reverte imediatamente para `L0` e aborta contenções em andamento.
+  - **Parada de Emergência (Kill Switch)**: volta imediatamente para `L0`, cancela pedidos pendentes e inicia a remoção dos bloqueios ativos, sem esperar por gateways offline.
 - **Saúde da Rede**: Card na **Visão Geral** que calcula a latência média agregada (`ms`) dos endpoints de segurança conectados e exibe alerta visual automático caso **mais de um endpoint de segurança** (por exemplo, `Pi-hole + AdGuard`) fique offline ou degradado simultaneamente.
 
 ---
@@ -268,6 +268,25 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
 4. **Monitoramento (`Visão Geral` e `Gateway e Integrações`)**:
    - Acompanhe o painel **Saúde da Rede** para ver a latência média agregada e alertas quando múltiplos endpoints de segurança caírem.
    - Use **Medir Latência / Sincronizar** para atualizar o status em lote de todos os serviços cadastrados.
+
+---
+
+## Remoção de bloqueios temporários
+
+Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), ele só é encerrado depois que **todos** os gateways e servidores DNS registrados confirmam que a regra não existe mais. Até lá, o OpenShield tenta de novo a cada 30 segundos, inclusive após reiniciar.
+
+| Estado em **Políticas** | Significado |
+| --- | --- |
+| **Aplicando** | A regra está sendo enviada; o resultado ainda não é conhecido. |
+| **Verificado** | Pelo menos um serviço confirmou a regra. Falhas em outros serviços aparecem na lista. |
+| **Simulado** | Nenhuma regra real foi criada. |
+| **Não confirmado** | Bloqueio criado por uma versão anterior, sem registro de onde foi aplicado. |
+| **Remoção pendente** | A regra ainda pode existir. A tela mostra cada serviço não confirmado e o último erro. |
+
+- **Tentar remover agora** repete a remoção imediatamente.
+- **Encerrar manualmente** (somente Administrador) serve para um serviço que não voltará. Remova a regra nele primeiro: o OpenShield deixa de tentar, e a auditoria registra quem confirmou a limpeza. Na API: `POST /api/v1/actions/<id>/close` com `{"confirmManualCleanup": true}`.
+- **DNS**: o OpenShield só apaga regras que ele mesmo criou. Em bloqueios DNS de versões anteriores não se sabe quem criou a regra, então ele apenas consulta o servidor. Apague a regra no servidor DNS, ou encerre o bloqueio manualmente se quiser mantê-la.
+- **OpenWrt**: o usuário RPC precisa de `file.exec` para `nft`. Com a persistência UCI ativa, também para `uci` e `/etc/init.d/firewall`. Sem essas permissões, a remoção fica pendente.
 
 ---
 

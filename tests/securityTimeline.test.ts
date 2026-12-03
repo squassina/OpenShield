@@ -214,4 +214,21 @@ describe('buildSecurityTimeline', () => {
     ]);
     expect(biz[0].status).toBe('verified');
   });
+
+  it.each([
+    ['verified', 'live', 'verified'],
+    ['verified', 'simulated', 'simulated'],
+    ['applying', 'live', 'warning'],
+    ['active', 'live', 'warning'],
+    ['removal_pending', 'live', 'warning'],
+    ['expired', 'live', 'info'],
+  ] as const)('shows a block that is %s (%s) as %s', (status, enforcementMode, expected) => {
+    const state = createBaseState();
+    state.context.profile = 'business';
+    state.executions = [
+      { id: 'x', status, enforcementMode, createdAt: '2026-11-15T11:58:00.000Z' },
+    ] as WorkspaceState['executions'];
+    const item = buildSecurityTimeline(state, 'desc').find((i) => i.id === 'tl-exec-x');
+    expect(item?.status).toBe(expected);
+  });
 });

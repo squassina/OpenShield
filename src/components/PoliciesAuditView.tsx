@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { getIntlLocale } from '../i18n';
 import { api } from '../lib/api';
+import { getExecutionStatusKey, isOutstandingBlock } from '../lib/executionStatus';
 import type { AutonomyLevel, WorkspaceState } from '../types/openshield';
 import { PaginationControls, usePagination } from './PaginationControls';
 
@@ -21,6 +22,8 @@ interface PoliciesAuditViewProps {
   onProposeAction: (incidentId: string, policyId: string, ttlSeconds?: number) => Promise<void>;
   onApproveExecution: (id: string) => Promise<void>;
   onRollbackExecution: (id: string) => Promise<void>;
+  canCloseExecutions: boolean;
+  onCloseExecution: (id: string) => Promise<void>;
   onChangeAutonomy: (level: AutonomyLevel) => Promise<void>;
   onTogglePersistentUci?: (enabled: boolean) => Promise<void>;
   busyKey: string | null;
@@ -34,6 +37,8 @@ export function PoliciesAuditView({
   onProposeAction,
   onApproveExecution,
   onRollbackExecution,
+  canCloseExecutions,
+  onCloseExecution,
   onChangeAutonomy,
   onTogglePersistentUci,
   busyKey,
@@ -45,6 +50,7 @@ export function PoliciesAuditView({
   const [selectedIncidentId, setSelectedIncidentId] = useState(state.incidents[0]?.id ?? '');
   const [selectedPolicyId, setSelectedPolicyId] = useState(state.policies[0]?.id ?? '');
   const [customTtl, setCustomTtl] = useState(45);
+  const [closingId, setClosingId] = useState<string | null>(null);
   const [prometheusText, setPrometheusText] = useState<string>('');
 
   useEffect(() => {
@@ -254,6 +260,8 @@ export function PoliciesAuditView({
               const remainingSec = exec.expiresAt
                 ? Math.max(0, Math.ceil((Date.parse(exec.expiresAt) - nowMs) / 1000))
                 : null;
+              const statusKey = getExecutionStatusKey(exec);
+              const removalPending = exec.status === 'removal_pending';
 
               return (
                 <div key={exec.id} className="p-4 space-y-2.5 text-xs">
@@ -265,26 +273,18 @@ export function PoliciesAuditView({
                       <span>·</span>
                       <span
                         className={
-                          exec.status === 'verified'
+                          statusKey === 'execVerified'
                             ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                            : exec.status === 'awaiting_approval'
+                            : exec.status === 'awaiting_approval' ||
+                                statusKey === 'execSimulated' ||
+                                isOutstandingBlock(exec)
                               ? 'text-amber-700 dark:text-amber-400 font-medium'
                               : exec.status === 'aborted_kill_switch'
                                 ? 'text-red-700 dark:text-red-400 font-medium'
                                 : 'text-slate-700 dark:text-slate-300 font-medium'
                         }
                       >
-                        {exec.status === 'verified'
-                          ? t('policies.execVerified')
-                          : exec.status === 'awaiting_approval'
-                            ? t('policies.execAwaitingApproval')
-                            : exec.status === 'dry_run'
-                              ? t('policies.execDryRun')
-                              : exec.status === 'expired'
-                                ? t('policies.execExpired')
-                                : exec.status === 'rolled_back'
-                                  ? t('policies.execRolledBack')
-                                  : t('policies.execAborted')}
+                        {t(`policies.${statusKey}`)}
                       </span>
                     </div>
 
@@ -355,7 +355,7 @@ export function PoliciesAuditView({
                             )}
                             <span
                               className={
-                                gw.status === 'failed'
+                                gw.status === 'failed' || gw.status === 'pending'
                                   ? 'text-red-700 dark:text-red-400 font-medium'
                                   : gw.status === 'reconciled'
                                     ? 'text-teal-700 dark:text-teal-300 font-medium'
@@ -367,6 +367,9 @@ export function PoliciesAuditView({
                               {t(`policies.gwStatus.${gw.status}`)}
                             </span>
                           </div>
+                          {(gw.status === 'failed' || gw.status === 'pending') && gw.detail && (
+                            <p className="w-full text-red-700 dark:text-red-400 break-words">{gw.detail}</p>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -394,10 +397,51 @@ export function PoliciesAuditView({
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium cursor-pointer disabled:opacity-50"
                       >
                         <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                        <span>{t('policies.rollbackNow')}</span>
+                        <span>{t(removalPending ? 'policies.retryRemoval' : 'policies.rollbackNow')}</span>
                       </button>
                     )}
+
+                    {removalPending && canCloseExecutions && closingId !== exec.id && (
+                      <button
+                        type="button"
+                        onClick={() => setClosingId(exec.id)}
+                        className="px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium cursor-pointer"
+                      >
+                        {t('policies.closeManually')}
+                      </button>
+                    )}
+                    {removalPending && (
+                      <span className="text-slate-600 dark:text-slate-400 tabular-nums">
+                        {t('policies.removalAttempts', { count: exec.removalAttempts ?? 0 })}
+                      </span>
+                    )}
                   </div>
+
+                  {removalPending && canCloseExecutions && closingId === exec.id && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-red-300 dark:border-red-500/50 p-3 space-y-2 text-red-700 dark:text-red-400"
+                    >
+                      <p>{t('policies.closeWarning')}</p>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={busyKey === `close-${exec.id}`}
+                          onClick={() => onCloseExecution(exec.id)}
+                          className="px-3 py-1.5 rounded-md bg-red-600 text-white hover:bg-red-500 font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {t('policies.closeConfirm')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setClosingId(null)}
+                          className="px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+                        >
+                          {t('policies.closeCancel')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
