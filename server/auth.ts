@@ -156,8 +156,8 @@ export class AuthService {
   }
 
   setupInitialAdmin(username: string, password: string): AuthUserSummary {
-    if (this.persistence.countAuthUsers() > 0) {
-      throw new Error('Já existe pelo menos um usuário configurado no painel.');
+    if (this.isAuthConfigured()) {
+      throw new Error('Já existe pelo menos um usuário configurado no painel ou no ambiente.');
     }
     const cleanUser = username.trim().toLowerCase() || 'admin';
     if (cleanUser.length < 2 || cleanUser.length > 48 || !/^[a-z0-9._-]+$/.test(cleanUser)) {

@@ -1,6 +1,5 @@
 import dotenv from 'dotenv';
 import express from 'express';
-import crypto from 'node:crypto';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import type {
@@ -23,6 +22,7 @@ import type {
 import { AuthService } from './server/auth.ts';
 import { HostMetricsCollector } from './server/hostMetrics.ts';
 import { OpenShieldStore } from './server/openshieldStore.ts';
+import { hasValidIngestToken, isAllowedOrigin, isIngestTokenConfigured } from './server/requestGuards.ts';
 
 dotenv.config();
 
@@ -36,20 +36,14 @@ function isSecureRequest(req: express.Request): boolean {
   return req.secure || req.headers['x-forwarded-proto'] === 'https';
 }
 
-function checkIngestToken(req: express.Request): boolean {
-  const configuredToken = process.env.OPENSHIELD_INGEST_TOKEN?.trim();
-  if (!configuredToken) return true;
-  const headerToken =
-    (typeof req.headers['x-openshield-ingest-token'] === 'string'
-      ? req.headers['x-openshield-ingest-token'].trim()
-      : '') ||
-    (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
-      ? req.headers.authorization.slice(7).trim()
-      : '');
-  const a = Buffer.from(headerToken, 'utf8');
-  const b = Buffer.from(configuredToken, 'utf8');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
+// Before body parsing, so a refused request is never read
+app.use('/api', (req, res, next) => {
+  if (!isAllowedOrigin(req.method, req.headers)) {
+    res.status(403).json({ error: 'Requisição de outro site recusada.', code: 'CROSS_ORIGIN' });
+    return;
+  }
+  next();
+});
 
 app.use(express.json({ limit: '1mb' }));
 
@@ -160,22 +154,34 @@ app.post('/api/v1/auth/logout', (req, res) => {
 
 // Enforce session authentication and propagate real RBAC actor into AsyncLocalStorage
 app.use('/api/v1', (req, res, next) => {
-  if (req.path.startsWith('/auth/') && !req.path.startsWith('/auth/users')) {
-    next();
-    return;
-  }
-
-  if (req.path.startsWith('/ingest/')) {
-    if (!checkIngestToken(req)) {
-      res.status(401).json({ error: 'Token de ingestão inválido ou ausente.' });
-      return;
-    }
+  // Express matches routes without regard to case, so this check must do the same
+  const routePath = req.path.toLowerCase();
+  if (routePath.startsWith('/auth/') && !routePath.startsWith('/auth/users')) {
     next();
     return;
   }
 
   const session = authService.authenticateFromCookie(req.headers.cookie);
-  if (authService.isAuthRequired() && !session) {
+  const authRequired = authService.isAuthRequired();
+
+  if (routePath.startsWith('/ingest/')) {
+    const canIngest = session?.role === 'admin' || session?.role === 'operator';
+    const isOpen = !authRequired && !isIngestTokenConfigured();
+    if (!canIngest && !isOpen && !hasValidIngestToken(req.headers)) {
+      res.status(401).json({
+        error: 'Ingestão recusada: envie um token válido ou entre como Operador ou Administrador.',
+        // Makes the dashboard ask for login when its session has expired
+        code: authRequired && !session ? 'AUTH_REQUIRED' : undefined,
+      });
+      return;
+    }
+    store.runWithAuthUser(canIngest ? { username: session.username, role: session.role } : null, () => {
+      next();
+    });
+    return;
+  }
+
+  if (authRequired && !session) {
     res.status(401).json({
       error: 'Autenticação necessária: faça login no painel OpenShield.',
       code: 'AUTH_REQUIRED',
@@ -352,7 +358,6 @@ app.post('/api/v1/ingest/events', (req, res) => {
     );
 
     const anyAccepted = results.some((r) => r.status === 'accepted');
-    const latestState = results[results.length - 1]?.state ?? store.getState();
     res.status(anyAccepted ? 201 : 202).json({
       count: results.length,
       statuses: results.map((r) => ({
@@ -360,7 +365,6 @@ app.post('/api/v1/ingest/events', (req, res) => {
         status: r.status,
         correlatedIncidentId: r.correlatedIncidentId,
       })),
-      state: latestState,
     });
   } catch (err) {
     res.status(403).json({ error: err instanceof Error ? err.message : 'Falha na ingestão de evento.' });
@@ -433,12 +437,12 @@ app.post('/api/v1/ingest/router-logs', express.text({ type: 'text/plain', limit:
       return;
     }
 
-    const result = store.ingestRouterLogs({
+    const { acceptedEntries, eventsIngested } = store.ingestRouterLogs({
       sourceIntegrationId,
       rawLog,
       entries,
     });
-    res.status(202).json(result);
+    res.status(202).json({ acceptedEntries, eventsIngested });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Falha na ingestão de logs do roteador.';
     const status = msg.includes('Proveniência rejeitada') || msg.includes('403') ? 403 : 400;

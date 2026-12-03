@@ -133,6 +133,12 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 | --- | --- | --- |
 | `PORT` | Porta HTTP da UI e do BFF | `3000` |
 | `OPENSHIELD_DB_PATH` | Caminho do banco SQLite WAL | `.openshield-data/openshield.sqlite3` |
+| `OPENSHIELD_AUTH_REQUIRED` | Exige login mesmo antes de existir um administrador | `false` |
+| `OPENSHIELD_ADMIN_USERNAME` | Usuário do administrador definido no ambiente | `admin` |
+| `OPENSHIELD_ADMIN_PASSWORD` | Senha do administrador definido no ambiente | Opcional. Quando definida, o login é exigido e a configuração inicial pela UI é recusada |
+| `OPENSHIELD_SESSION_SECRET` | Segredo que assina as sessões (mínimo de 16 caracteres) | Gerado e salvo no SQLite quando vazio |
+| `OPENSHIELD_INGEST_TOKEN` | Token para envio de eventos e logs | Opcional. Veja [Acesso à ingestão](#acesso-à-ingestão) |
+| `APP_URL` | Endereço público do painel, por exemplo `https://openshield.exemplo` | Necessário apenas atrás de um proxy que altera o cabeçalho `Host` |
 | `OPENSHIELD_OPENWRT_URL` | Fallback de URL `/ubus` do OpenWrt | Opcional (configurável na UI) |
 | `OPENSHIELD_OPENWRT_USERNAME` | Fallback de usuário RPC OpenWrt | Opcional (`openshield` ou `root`) |
 | `OPENSHIELD_OPENWRT_PASSWORD` | Fallback de senha RPC OpenWrt | Opcional (cofre na UI tem prioridade) |
@@ -144,6 +150,8 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 | `OPENSHIELD_OLLAMA_URL` | Endpoint do Ollama local | `http://127.0.0.1:11434` |
 | `OPENSHIELD_OLLAMA_MODEL` | Modelo padrão no Ollama | `llama3.1:8b` |
 | `GEMINI_API_KEY` | Chave para segunda opinião opcional em nuvem | Usada só com *opt-in* manual e payload sanitizado |
+
+> **Atualização no Docker**: versões anteriores do `docker-compose.yml` ignoravam as variáveis de login, sessão, ingestão e `APP_URL`. Se elas já estiverem no seu `.env`, passam a valer após a atualização, e o painel pode começar a exigir login.
 
 ### Segurança de Credenciais e Backup
 
@@ -271,4 +279,22 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
 - `POST /api/v1/integrations/sync-all` — sincroniza e mede latência de todos os adaptadores cadastrados.
 - `POST /api/v1/ingest/events` — endpoint de ingestão na LAN aceitando objeto único `openshield.event.v1` ou `{ "events": [...] }`. Exige que `sourceIntegrationId` esteja previamente cadastrado (verificação estrita de proveniência).
 - `GET /api/v1/workspace/backup` / `POST /api/v1/workspace/restore` — exportação/importação de backup JSON sanitizado.
+- `POST /api/v1/ingest/router-logs?sourceIntegrationId=<id>` — recebe logs do roteador em texto puro ou JSON.
 - `GET /metrics` — métricas no formato Prometheus (`openshield_http_requests_total`, `openshield_events_ingested_total`, `openshield_outbox_pending_total`, entre outras).
+
+### Acesso à ingestão
+
+| Login exigido | Token configurado | Quem pode enviar |
+| --- | --- | --- |
+| Não | Não | Qualquer dispositivo da LAN |
+| Não | Sim | Token válido, ou sessão de Operador/Administrador |
+| Sim | Não | Somente sessão de Operador/Administrador |
+| Sim | Sim | Token válido, ou sessão de Operador/Administrador |
+
+Envie o token em `X-OpenShield-Ingest-Token` ou em `Authorization: Bearer <token>`. Se o login for exigido, roteadores e scripts precisam do token.
+
+As respostas de ingestão contêm apenas o resultado do processamento. **Mudança incompatível**: o campo `state` foi removido. Para ler o workspace, use `GET /api/v1/state` com uma sessão.
+
+### Requisições de outros sites
+
+Requisições de alteração em `/api` são recusadas com `403` (`CROSS_ORIGIN`) quando o cabeçalho `Origin` não corresponde ao `Host` nem a `APP_URL`. Scripts que não enviam `Origin` continuam funcionando.
