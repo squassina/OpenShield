@@ -1,6 +1,5 @@
 import dotenv from 'dotenv';
 import express from 'express';
-import crypto from 'node:crypto';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import type {
@@ -21,10 +20,20 @@ import type {
   SimulatedRole,
 } from './src/types/openshield.ts';
 import { AuthService } from './server/auth.ts';
+import { OpenShieldError } from './server/errors.ts';
 import { HostMetricsCollector } from './server/hostMetrics.ts';
 import { OpenShieldStore } from './server/openshieldStore.ts';
+import { parseProtectedIps } from './server/protectedAddresses.ts';
+import { hasValidIngestToken, isAllowedOrigin, isIngestTokenConfigured } from './server/requestGuards.ts';
 
 dotenv.config();
+
+try {
+  parseProtectedIps();
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
@@ -32,24 +41,27 @@ const store = new OpenShieldStore();
 const authService = new AuthService(store.getPersistence());
 const hostMetrics = new HostMetricsCollector(store.getPersistence().getDbFilePath());
 
+/** Replies with the error's own status and code, or with the route's fallback for other errors. */
+function sendError(res: express.Response, err: unknown, fallbackStatus: number, fallbackMessage: string): void {
+  if (err instanceof OpenShieldError) {
+    res.status(err.status).json({ error: err.message, code: err.code, blockIds: err.blockIds });
+    return;
+  }
+  res.status(fallbackStatus).json({ error: err instanceof Error ? err.message : fallbackMessage });
+}
+
 function isSecureRequest(req: express.Request): boolean {
   return req.secure || req.headers['x-forwarded-proto'] === 'https';
 }
 
-function checkIngestToken(req: express.Request): boolean {
-  const configuredToken = process.env.OPENSHIELD_INGEST_TOKEN?.trim();
-  if (!configuredToken) return true;
-  const headerToken =
-    (typeof req.headers['x-openshield-ingest-token'] === 'string'
-      ? req.headers['x-openshield-ingest-token'].trim()
-      : '') ||
-    (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
-      ? req.headers.authorization.slice(7).trim()
-      : '');
-  const a = Buffer.from(headerToken, 'utf8');
-  const b = Buffer.from(configuredToken, 'utf8');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
+// Before body parsing, so a refused request is never read
+app.use('/api', (req, res, next) => {
+  if (!isAllowedOrigin(req.method, req.headers)) {
+    res.status(403).json({ error: 'Requisição de outro site recusada.', code: 'CROSS_ORIGIN' });
+    return;
+  }
+  next();
+});
 
 app.use(express.json({ limit: '1mb' }));
 
@@ -160,22 +172,34 @@ app.post('/api/v1/auth/logout', (req, res) => {
 
 // Enforce session authentication and propagate real RBAC actor into AsyncLocalStorage
 app.use('/api/v1', (req, res, next) => {
-  if (req.path.startsWith('/auth/') && !req.path.startsWith('/auth/users')) {
-    next();
-    return;
-  }
-
-  if (req.path.startsWith('/ingest/')) {
-    if (!checkIngestToken(req)) {
-      res.status(401).json({ error: 'Token de ingestão inválido ou ausente.' });
-      return;
-    }
+  // Express matches routes without regard to case, so this check must do the same
+  const routePath = req.path.toLowerCase();
+  if (routePath.startsWith('/auth/') && !routePath.startsWith('/auth/users')) {
     next();
     return;
   }
 
   const session = authService.authenticateFromCookie(req.headers.cookie);
-  if (authService.isAuthRequired() && !session) {
+  const authRequired = authService.isAuthRequired();
+
+  if (routePath.startsWith('/ingest/')) {
+    const canIngest = session?.role === 'admin' || session?.role === 'operator';
+    const isOpen = !authRequired && !isIngestTokenConfigured();
+    if (!canIngest && !isOpen && !hasValidIngestToken(req.headers)) {
+      res.status(401).json({
+        error: 'Ingestão recusada: envie um token válido ou entre como Operador ou Administrador.',
+        // Makes the dashboard ask for login when its session has expired
+        code: authRequired && !session ? 'AUTH_REQUIRED' : undefined,
+      });
+      return;
+    }
+    store.runWithAuthUser(canIngest ? { username: session.username, role: session.role } : null, () => {
+      next();
+    });
+    return;
+  }
+
+  if (authRequired && !session) {
     res.status(401).json({
       error: 'Autenticação necessária: faça login no painel OpenShield.',
       code: 'AUTH_REQUIRED',
@@ -352,7 +376,6 @@ app.post('/api/v1/ingest/events', (req, res) => {
     );
 
     const anyAccepted = results.some((r) => r.status === 'accepted');
-    const latestState = results[results.length - 1]?.state ?? store.getState();
     res.status(anyAccepted ? 201 : 202).json({
       count: results.length,
       statuses: results.map((r) => ({
@@ -360,7 +383,6 @@ app.post('/api/v1/ingest/events', (req, res) => {
         status: r.status,
         correlatedIncidentId: r.correlatedIncidentId,
       })),
-      state: latestState,
     });
   } catch (err) {
     res.status(403).json({ error: err instanceof Error ? err.message : 'Falha na ingestão de evento.' });
@@ -433,12 +455,12 @@ app.post('/api/v1/ingest/router-logs', express.text({ type: 'text/plain', limit:
       return;
     }
 
-    const result = store.ingestRouterLogs({
+    const { acceptedEntries, eventsIngested } = store.ingestRouterLogs({
       sourceIntegrationId,
       rawLog,
       entries,
     });
-    res.status(202).json(result);
+    res.status(202).json({ acceptedEntries, eventsIngested });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Falha na ingestão de logs do roteador.';
     const status = msg.includes('Proveniência rejeitada') || msg.includes('403') ? 403 : 400;
@@ -483,11 +505,11 @@ app.patch('/api/v1/integrations/:id/mode', async (req, res) => {
     const result = await store.testAndSwitchIntegrationMode(req.params.id, mode, liveEndpointUrl);
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao alternar modo.' });
+    sendError(res, err, 400, 'Falha ao alternar modo.');
   }
 });
 
-app.patch('/api/v1/integrations/:id/config', (req, res) => {
+app.patch('/api/v1/integrations/:id/config', async (req, res) => {
   try {
     const body = req.body as {
       name?: string;
@@ -500,19 +522,19 @@ app.patch('/api/v1/integrations/:id/config', (req, res) => {
       secret?: string;
       clearSecret?: boolean;
     };
-    const state = store.updateIntegrationConfig(req.params.id, body);
+    const state = await store.updateIntegrationConfig(req.params.id, body);
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao salvar configuração.' });
+    sendError(res, err, 400, 'Falha ao salvar configuração.');
   }
 });
 
-app.delete('/api/v1/integrations/:id', (req, res) => {
+app.delete('/api/v1/integrations/:id', async (req, res) => {
   try {
-    const state = store.removeIntegration(req.params.id);
+    const state = await store.removeIntegration(req.params.id);
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao remover serviço.' });
+    sendError(res, err, 400, 'Falha ao remover serviço.');
   }
 });
 
@@ -603,21 +625,21 @@ app.delete('/api/v1/devices/:id', (req, res) => {
 });
 
 // Optional Demo Scenario, Reset & Sanitized Backup/Restore
-app.post('/api/v1/workspace/load-demo', (_req, res) => {
+app.post('/api/v1/workspace/load-demo', async (_req, res) => {
   try {
-    const state = store.loadDemoScenario();
+    const state = await store.loadDemoScenario();
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao carregar cenário demo.' });
+    sendError(res, err, 400, 'Falha ao carregar cenário demo.');
   }
 });
 
-app.post('/api/v1/workspace/reset', (_req, res) => {
+app.post('/api/v1/workspace/reset', async (_req, res) => {
   try {
-    const state = store.resetWorkspace();
+    const state = await store.resetWorkspace();
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao limpar inventário.' });
+    sendError(res, err, 400, 'Falha ao limpar inventário.');
   }
 });
 
@@ -625,12 +647,12 @@ app.get('/api/v1/workspace/backup', (_req, res) => {
   res.json(store.exportSanitizedBackup());
 });
 
-app.post('/api/v1/workspace/restore', (req, res) => {
+app.post('/api/v1/workspace/restore', async (req, res) => {
   try {
-    const state = store.restoreSanitizedBackup(req.body);
+    const state = await store.restoreSanitizedBackup(req.body);
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao restaurar backup.' });
+    sendError(res, err, 400, 'Falha ao restaurar backup.');
   }
 });
 
@@ -667,7 +689,7 @@ app.post('/api/v1/dns', async (req, res) => {
     const state = await store.addDnsInsight(body);
     res.status(201).json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao adicionar domínio DNS.' });
+    sendError(res, err, 400, 'Falha ao adicionar domínio DNS.');
   }
 });
 
@@ -677,7 +699,7 @@ app.post('/api/v1/dns/:id/list-status', async (req, res) => {
     const state = await store.updateDnsListStatus(req.params.id, listStatus);
     res.json(state);
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Falha ao atualizar lista DNS.' });
+    sendError(res, err, 403, 'Falha ao atualizar lista DNS.');
   }
 });
 
@@ -719,7 +741,7 @@ app.post('/api/v1/actions/propose', async (req, res) => {
     const result = await store.proposePolicyAction(body);
     res.status(201).json(result);
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Ação bloqueada pela política.' });
+    sendError(res, err, 403, 'Ação bloqueada pela política.');
   }
 });
 
@@ -728,7 +750,7 @@ app.post('/api/v1/actions/:id/approve', async (req, res) => {
     const state = await store.approveL3Execution(req.params.id);
     res.json(state);
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Falha ao aprovar ação L3.' });
+    sendError(res, err, 403, 'Falha ao aprovar ação L3.');
   }
 });
 
@@ -737,7 +759,16 @@ app.post('/api/v1/actions/:id/rollback', async (req, res) => {
     const state = await store.rollbackExecution(req.params.id);
     res.json(state);
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Falha ao executar rollback.' });
+    sendError(res, err, 403, 'Falha ao executar rollback.');
+  }
+});
+
+app.post('/api/v1/actions/:id/close', (req, res) => {
+  try {
+    const { confirmManualCleanup } = (req.body ?? {}) as { confirmManualCleanup?: unknown };
+    res.json(store.closeExecutionManually(req.params.id, confirmManualCleanup === true));
+  } catch (err) {
+    sendError(res, err, 403, 'Falha ao encerrar bloqueio.');
   }
 });
 
@@ -763,7 +794,7 @@ app.post('/api/v1/router-access/:id/block', async (req, res) => {
       msg.includes('Kill Switch') || msg.includes('RBAC') || msg.includes('Permissão')
         ? 403
         : 400;
-    res.status(status).json({ error: msg });
+    sendError(res, err, status, msg);
   }
 });
 

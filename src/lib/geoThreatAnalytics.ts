@@ -348,6 +348,10 @@ export function buildGeoThreatSummary(
     ? state.executions
     : state.executions.filter((e) => scopedIncidentIds.has(e.incidentId));
 
+  // Simulated and unconfirmed blocks must not be shown as blocked traffic
+  const isConfirmedBlock = (exec: ActionExecution) =>
+    exec.enforcementMode !== 'simulated' && (exec.status === 'verified' || exec.status === 'expired');
+
   // Track active/historical blocked external IPs from executions so related events know they were blocked
   const blockedExecutionIps = new Set<string>();
   const linkedExecutionIds = new Set<string>();
@@ -357,8 +361,7 @@ export function buildGeoThreatSummary(
   for (const exec of scopedExecutions) {
     if (
       exec.actionType === 'nftables_temp_drop' &&
-      exec.status !== 'rolled_back' &&
-      exec.status !== 'aborted_kill_switch' &&
+      isConfirmedBlock(exec) &&
       exec.targetIp
     ) {
       const clean = normalizeIp(exec.targetIp);
@@ -523,8 +526,7 @@ export function buildGeoThreatSummary(
   for (const exec of scopedExecutions) {
     if (
       exec.actionType === 'nftables_temp_drop' &&
-      exec.status !== 'rolled_back' &&
-      exec.status !== 'aborted_kill_switch' &&
+      isConfirmedBlock(exec) &&
       !linkedExecutionIds.has(exec.id) &&
       exec.targetIp
     ) {

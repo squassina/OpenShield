@@ -114,7 +114,6 @@ export const api = {
     requestJson<{
       count: number;
       statuses: { eventId: string; status: string; correlatedIncidentId: string | null }[];
-      state: WorkspaceState;
     }>('/api/v1/ingest/events', {
       method: 'POST',
       body: JSON.stringify({ events }),
@@ -133,7 +132,7 @@ export const api = {
       occurredAt?: string;
     }>;
   }) =>
-    requestJson<{ acceptedEntries: number; eventsIngested: number; state: WorkspaceState }>(
+    requestJson<{ acceptedEntries: number; eventsIngested: number }>(
       '/api/v1/ingest/router-logs',
       {
         method: 'POST',
@@ -368,6 +367,12 @@ export const api = {
   rollbackExecution: (executionId: string) =>
     requestJson<WorkspaceState>(`/api/v1/actions/${executionId}/rollback`, {
       method: 'POST',
+    }),
+
+  closeExecution: (executionId: string) =>
+    requestJson<WorkspaceState>(`/api/v1/actions/${executionId}/close`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmManualCleanup: true }),
     }),
 
   triggerKillSwitch: (active: boolean) =>

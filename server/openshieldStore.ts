@@ -9,6 +9,7 @@ import type {
   DnsInsight,
   EnvSecretStatus,
   EventSeverity,
+  GatewayEnforcementDetail,
   Incident,
   IntegrationAdapter,
   LatencySample,
@@ -31,7 +32,10 @@ import type {
   WorkspaceState,
 } from '../src/types/openshield.ts';
 import {
+  addTemporaryDnsBlock,
   pushDnsRuleLive,
+  removeTemporaryDnsBlock,
+  selectLiveDnsServers,
   syncAdguardLive,
   syncPiholeLive,
   syncTechnitiumLive,
@@ -39,8 +43,11 @@ import {
 } from './adapters/dnsAdapters.ts';
 import {
   applyFirewallRuleLive,
+  assertValidIp,
+  canonicalIp,
   reconcileGatewayFirewallRulesLive,
   rollbackFirewallRuleLive,
+  selectLiveGatewayAdapters,
 } from './adapters/firewallAdapter.ts';
 import { boundedFetchJson } from './adapters/httpClient.ts';
 import { runLocalOllamaInvestigation } from './adapters/ollamaAdapter.ts';
@@ -62,9 +69,12 @@ import {
   syncWireGuardLive,
 } from './adapters/secondaryAdapters.ts';
 import { correlateEventIntoIncidents } from './correlator.ts';
+import { OpenShieldError } from './errors.ts';
 import { buildSanitizedContext, runSanitizedCloudInvestigation } from './geminiSanitizer.ts';
 import { deliverNotification, type AlertDispatchPayload } from './notifier.ts';
+import { isSameAlertDestination, isSameDestination, resolveCredential, type Credential } from './credentials.ts';
 import { SqlitePersistence } from './persistence.ts';
+import { assertNotProtected } from './protectedAddresses.ts';
 
 const SECRET_FIELD_PATTERN = /(password|passwd|secret|token|api_key|apikey|private_key|credential)/i;
 const AUTONOMY_RANK: Record<AutonomyLevel, number> = { L0: 0, L1: 1, L2: 2, L3: 3 };
@@ -81,6 +91,27 @@ const DEFAULT_PERIODIC_SYNC: PeriodicSyncConfig = {
   intervalSeconds: 60,
 };
 
+const REMOVAL_RETRY_MS = 30_000;
+
+type Actor = { actor: string; role: string };
+const TIMER_ACTOR: Actor = { actor: 'openshield-policy-timer', role: 'system' };
+
+type RemovalReason = NonNullable<ActionExecution['removalReason']>;
+const FINAL_STATUS = {
+  expired: 'expired',
+  rolled_back: 'rolled_back',
+  aborted_kill_switch: 'aborted_kill_switch',
+  apply_failed: 'rolled_back',
+} as const satisfies Record<RemovalReason, ActionExecution['status']>;
+
+const isDnsBlock = (exec: ActionExecution) => exec.actionType === 'dns_block_domain';
+const isFirewallBlock = (exec: ActionExecution) =>
+  exec.actionType === 'nftables_temp_drop' || exec.actionType === 'isolate_iot_segment';
+
+/** A DNS rule that OpenShield did not create is not removed. */
+const needsRemoval = (result: GatewayEnforcementDetail) =>
+  result.status !== 'rolled_back' && result.ruleCreated !== false;
+
 function minutesAgoIso(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
 }
@@ -90,6 +121,11 @@ export class OpenShieldStore {
   private state: WorkspaceState;
   private listeners: Set<() => void> = new Set();
   private periodicSyncInFlight = false;
+  private removalsInFlight = new Map<string, Promise<void>>();
+  private appliesInFlight = new Set<{ executionId: string }>();
+  private reservedTargets = new Set<string>();
+  private maintenanceActive = false;
+  private maintenanceRuns = 0;
   private authContextStorage = new AsyncLocalStorage<{ username: string; role: SimulatedRole }>();
 
   constructor(persistence?: SqlitePersistence) {
@@ -117,6 +153,16 @@ export class OpenShieldStore {
       const recentAudit = this.persistence.loadRecentAudit(200);
       if (recentAudit.length > 0) {
         this.state.auditLog = recentAudit;
+      }
+      const older = this.state.executions.filter(
+        (e) => (e.status === 'active' || e.status === 'verified') && !e.gatewayResults,
+      );
+      const interrupted = this.state.executions.filter((e) => e.status === 'applying');
+      if (older.length + interrupted.length > 0) {
+        older.forEach((e) => this.recordTargetsOfOlderBlock(e));
+        // The rule may have been applied just before OpenShield stopped.
+        interrupted.forEach((e) => this.beginRemoval(e, 'apply_failed', TIMER_ACTOR));
+        this.persistence.saveSnapshot(this.state);
       }
     } else {
       this.state = this.createInitialState();
@@ -193,34 +239,23 @@ export class OpenShieldStore {
     }
   }
 
-  private hasEnvFallback(adapter: IntegrationAdapter): { hasSecret: boolean; usernameHint?: string } {
-    if (adapter.kind === 'openwrt-rpcd') {
-      return {
-        hasSecret: Boolean(process.env.OPENSHIELD_OPENWRT_PASSWORD),
-        usernameHint: process.env.OPENSHIELD_OPENWRT_USERNAME || undefined,
-      };
-    }
-    if (adapter.kind === 'pihole-v6') {
-      return { hasSecret: Boolean(process.env.OPENSHIELD_PIHOLE_PASSWORD) };
-    }
-    if (adapter.kind === 'adguard-home') {
-      return {
-        hasSecret: Boolean(process.env.OPENSHIELD_ADGUARD_PASSWORD),
-        usernameHint: process.env.OPENSHIELD_ADGUARD_USERNAME || undefined,
-      };
-    }
-    return { hasSecret: false };
+  /** The only way to get a service credential, so that it always matches the service's current URL. */
+  private getCredential(service: IntegrationAdapter | string): Credential {
+    const id = typeof service === 'string' ? service : service.id;
+    const adapter = this.state.integrations.find((i) => i.id === id);
+    // A running operation may hold a service that a restore has replaced.
+    if (!adapter || (typeof service !== 'string' && adapter !== service)) return {};
+    return resolveCredential(adapter.kind, adapter.liveEndpointUrl, this.persistence.getServiceCredential(id));
   }
 
   getState(): WorkspaceState {
     const cloned = structuredClone(this.state);
     cloned.integrations = cloned.integrations.map((adapter) => {
-      const stored = this.persistence.getServiceCredential(adapter.id);
-      const envFallback = this.hasEnvFallback(adapter);
+      const credential = this.getCredential(adapter.id);
       return {
         ...adapter,
-        hasCredential: Boolean(stored?.secret) || envFallback.hasSecret,
-        usernameHint: stored?.username || envFallback.usernameHint || adapter.usernameHint,
+        hasCredential: Boolean(credential.secret),
+        usernameHint: credential.username || adapter.usernameHint,
       };
     });
     cloned.notifications = (cloned.notifications ?? []).map((dest) => {
@@ -245,7 +280,7 @@ export class OpenShieldStore {
       check('OPENSHIELD_OPENWRT_URL', 'URL rpcd/ubus OpenWrt (Fallback)', 'Gateway OpenWrt'),
       check('OPENSHIELD_OPENWRT_USERNAME', 'Usuário RPC OpenWrt (Fallback)', 'Gateway OpenWrt'),
       check('OPENSHIELD_OPENWRT_PASSWORD', 'Senha RPC OpenWrt (Fallback)', 'Gateway OpenWrt'),
-      check('OPENSHIELD_PIHOLE_PASSWORD', 'Token Pi-hole Global (Fallback)', 'Pi-hole DNS'),
+      check('OPENSHIELD_PIHOLE_PASSWORD', 'Senha Pi-hole (Fallback)', 'Pi-hole DNS'),
       check('OPENSHIELD_OLLAMA_URL', 'Endpoint Runtime Ollama (Fallback)', 'IA Local-First'),
       check('GEMINI_API_KEY', 'Chave Gemini (Opcional Nuvem)', 'IA Segunda Opinião'),
     ];
@@ -362,72 +397,22 @@ export class OpenShieldStore {
   tickTimers(): void {
     const now = Date.now();
     let changed = false;
-    const expiredDnsToRevert: { execId: string; domain: string }[] = [];
-    const expiredFwToRevert: {
-      execId: string;
-      targetIp?: string;
-      ruleRef?: string;
-      enforcementMode?: 'live' | 'simulated';
-      persistentUci?: boolean;
-      gatewayResults?: ActionExecution['gatewayResults'];
-      siteId?: string;
-    }[] = [];
 
     for (const exec of this.state.executions) {
-      if ((exec.status === 'active' || exec.status === 'verified') && exec.expiresAt) {
-        if (now >= Date.parse(exec.expiresAt)) {
-          exec.status = 'expired';
-          exec.verificationDetail = `TTL de ${exec.ttlSeconds}s expirado automaticamente; regra temporária removida do adaptador.`;
-          exec.rollbackAvailable = false;
-          const inc = this.state.incidents.find((i) => i.id === exec.incidentId);
-          if (exec.actionType === 'dns_block_domain' && exec.targetDomain) {
-            expiredDnsToRevert.push({ execId: exec.id, domain: exec.targetDomain });
-          } else if (
-            exec.actionType === 'nftables_temp_drop' ||
-            exec.actionType === 'isolate_iot_segment'
-          ) {
-            expiredFwToRevert.push({
-              execId: exec.id,
-              targetIp: exec.targetIp,
-              ruleRef: exec.ruleRef,
-              enforcementMode: exec.enforcementMode,
-              persistentUci: exec.persistentUci,
-              gatewayResults: exec.gatewayResults,
-              siteId: inc?.siteId,
-            });
-            if (exec.targetIp) {
-              const dev = this.state.devices.find(
-                (d) => normalizeIpAddress(d.ip) === normalizeIpAddress(exec.targetIp ?? ''),
-              );
-              if (dev && dev.status === 'isolated') {
-                dev.status = 'attention';
-              }
-            }
-          }
-          for (const attempt of this.state.routerAccessAttempts ?? []) {
-            if (attempt.linkedExecutionId === exec.id && attempt.status === 'blocked') {
-              attempt.status = 'observed';
-              attempt.blockedUntil = undefined;
-            }
-          }
-          this.addAudit({
-            eventType: 'action.expired',
-            actor: 'openshield-policy-timer',
-            role: 'system',
-            targetId: exec.id,
-            outcome: 'success',
-            detail: `Contenção "${exec.targetLabel}" expirada por TTL (${exec.ttlSeconds}s) e revertida com segurança.`,
-          });
-          if (inc && inc.status === 'contained') {
-            inc.status = 'resolved';
-          }
-          changed = true;
-        }
+      if (
+        (exec.status === 'applying' || exec.status === 'active' || exec.status === 'verified') &&
+        exec.expiresAt &&
+        now >= Date.parse(exec.expiresAt)
+      ) {
+        this.beginRemoval(exec, 'expired', TIMER_ACTOR);
+        changed = true;
       }
     }
 
     for (const attempt of this.state.routerAccessAttempts ?? []) {
       if (attempt.status === 'blocked' && attempt.blockedUntil && now >= Date.parse(attempt.blockedUntil)) {
+        // A linked block releases the attempt itself, once its removal is confirmed.
+        if (this.listOutstandingBlocks().some((e) => e.id === attempt.linkedExecutionId)) continue;
         attempt.status = 'observed';
         attempt.blockedUntil = undefined;
         changed = true;
@@ -438,11 +423,10 @@ export class OpenShieldStore {
       this.notify();
     }
 
-    for (const item of expiredDnsToRevert) {
-      void this.revertLiveDnsOnExpiry(item.execId, item.domain);
-    }
-    for (const fwItem of expiredFwToRevert) {
-      void this.revertLiveFirewallOnExpiry(fwItem);
+    for (const exec of this.state.executions) {
+      if (exec.status === 'removal_pending' && now >= Date.parse(exec.nextRemovalAt ?? '1970-01-01')) {
+        void this.attemptRemoval(exec.id, TIMER_ACTOR);
+      }
     }
 
     const periodic = this.state.context.periodicSync;
@@ -503,56 +487,448 @@ export class OpenShieldStore {
     }
   }
 
-  private async revertLiveDnsOnExpiry(execId: string, domain: string): Promise<void> {
-    const { notes } = await this.applyDnsRuleToLiveAdapters(domain, 'monitored');
-    if (notes.length > 0) {
-      const exec = this.state.executions.find((e) => e.id === execId);
-      if (exec) {
-        exec.verificationDetail = `${exec.verificationDetail} (${notes.join(' · ')})`;
+  /** Live blocks that may still have a rule on a gateway or DNS server. */
+  listOutstandingBlocks(filter: { serviceId?: string; ip?: string; domain?: string } = {}): ActionExecution[] {
+    const ip = filter.ip === undefined ? undefined : canonicalIp(filter.ip);
+    const domain = filter.domain?.trim().toLowerCase();
+    return this.state.executions.filter(
+      (e) =>
+        e.enforcementMode === 'live' &&
+        (isDnsBlock(e) || isFirewallBlock(e)) &&
+        ['applying', 'active', 'verified', 'removal_pending'].includes(e.status) &&
+        (!filter.serviceId || e.gatewayResults?.some((r) => r.gatewayId === filter.serviceId)) &&
+        (ip === undefined || (isFirewallBlock(e) && canonicalIp(e.targetIp ?? '') === ip)) &&
+        (domain === undefined || (isDnsBlock(e) && e.targetDomain?.trim().toLowerCase() === domain)),
+    );
+  }
+
+  /**
+   * Runs a change that could leave a rule behind, after the affected blocks are confirmed removed.
+   * If one remains, it throws and changes nothing. The caller checks permissions and input first.
+   */
+  private async runMaintenance<T>(serviceId: string | undefined, change: () => T): Promise<T> {
+    if (this.maintenanceActive) {
+      throw new Error('Outra manutenção está em andamento. Tente novamente em alguns segundos.');
+    }
+    const affected = this.listOutstandingBlocks({ serviceId });
+    if (affected.length > 0) {
+      this.maintenanceActive = true;
+      try {
+        const by = this.currentActor();
+        for (const exec of affected) this.beginRemoval(exec, 'rolled_back', by);
         this.notify();
+        await Promise.all(affected.map((exec) => this.attemptRemoval(exec.id, by)));
+      } finally {
+        this.maintenanceActive = false;
       }
+      const remaining = this.listOutstandingBlocks({ serviceId });
+      if (remaining.length > 0) {
+        throw new OpenShieldError(
+          'BLOCK_OUTSTANDING',
+          409,
+          `Nada foi alterado: a remoção de ${remaining.length} bloqueio(s) ainda não foi confirmada ` +
+            `(${remaining.map((e) => e.targetLabel).join(', ')}). Tente novamente ou encerre-os em Execuções.`,
+          remaining.map((e) => e.id),
+        );
+      }
+    }
+    // Blocks that are still being checked compare this number before they are applied.
+    this.maintenanceRuns += 1;
+    return change();
+  }
+
+  private assertManualDnsChange(domain: string, listStatus: DnsInsight['listStatus']): void {
+    const outstanding = this.listOutstandingBlocks({ domain }).map((e) => e.id);
+    if (outstanding.length > 0) {
+      throw new OpenShieldError(
+        'BLOCK_OUTSTANDING',
+        409,
+        `"${domain}" tem um bloqueio temporário em andamento. Encerre-o antes de alterar a lista.`,
+        outstanding,
+      );
+    }
+    if (listStatus === 'blocked' && this.state.context.killSwitchActive) {
+      throw new OpenShieldError('KILL_SWITCH_ACTIVE', 403, 'Kill Switch ativo: novos bloqueios DNS estão suspensos.');
     }
   }
 
-  private async revertLiveFirewallOnExpiry(item: {
-    execId: string;
-    targetIp?: string;
-    ruleRef?: string;
-    enforcementMode?: 'live' | 'simulated';
-    persistentUci?: boolean;
-    gatewayResults?: ActionExecution['gatewayResults'];
-    siteId?: string;
-  }): Promise<void> {
-    if (item.enforcementMode !== 'live') return;
-    try {
-      const res = await rollbackFirewallRuleLive(
-        this.state.integrations,
-        {
-          executionId: item.execId,
-          targetIp: item.targetIp,
-          ruleRef: item.ruleRef,
-          enforcementMode: item.enforcementMode,
-          persistentUci: item.persistentUci,
-          gatewayResults: item.gatewayResults,
-        },
-        (id) => this.persistence.getServiceCredential(id),
-        item.siteId,
-      );
-      const exec = this.state.executions.find((e) => e.id === item.execId);
-      if (exec) {
-        exec.verificationDetail = `${exec.verificationDetail} (${res.detail})`;
-        if (res.gatewayResults) {
-          exec.gatewayResults = res.gatewayResults;
+  /** Older versions did not record targets, so every live one may have the rule. */
+  private recordTargetsOfOlderBlock(exec: ActionExecution): void {
+    let targets: IntegrationAdapter[] = [];
+    let live = false;
+    if (isDnsBlock(exec)) {
+      // The old enforcement mode is not reliable for DNS.
+      targets = selectLiveDnsServers(this.state.integrations);
+      live = targets.length > 0;
+    } else if (isFirewallBlock(exec) && exec.enforcementMode === 'live') {
+      targets = selectLiveGatewayAdapters(this.state.integrations);
+      live = true;
+    }
+    exec.enforcementMode = live ? 'live' : 'simulated';
+    if (live) exec.status = 'active';
+    exec.gatewayResults = targets.map((target) => ({
+      gatewayId: target.id,
+      gatewayName: target.name,
+      enforcementMode: 'live',
+      status: 'pending',
+      detail: 'Bloqueio de uma versão anterior; a regra não foi confirmada neste serviço.',
+    }));
+  }
+
+  /** Ends a block. A live block stays visible until every target confirms that its rule is gone. */
+  private beginRemoval(exec: ActionExecution, reason: RemovalReason, by: Actor): void {
+    if (!exec.gatewayResults) this.recordTargetsOfOlderBlock(exec);
+    const nothingToRemove = exec.gatewayResults?.length && !exec.gatewayResults.some(needsRemoval);
+    if (exec.enforcementMode !== 'live' || (nothingToRemove && !this.isApplying(exec.id))) {
+      exec.removalReason ??= reason;
+      this.finishRemoval(exec, exec.removalReason, by);
+      return;
+    }
+    exec.nextRemovalAt = new Date().toISOString();
+    if (exec.status === 'removal_pending') return;
+
+    exec.status = 'removal_pending';
+    exec.removalReason = reason;
+    exec.removalAttempts = 0;
+    exec.rollbackAvailable = true;
+    exec.verificationDetail = 'Remoção iniciada; aguardando confirmação.';
+    this.addAudit({
+      eventType: 'action.removal_pending',
+      ...by,
+      targetId: exec.id,
+      outcome: 'success',
+      detail: `Remoção de "${exec.targetLabel}" iniciada; o bloqueio continua pendente até a confirmação.`,
+    });
+  }
+
+  /** Tries to remove a pending block now. Joins an attempt that is already running. Never throws. */
+  private attemptRemoval(executionId: string, by: Actor): Promise<void> {
+    const running = this.removalsInFlight.get(executionId);
+    if (running) return running;
+    const attempt = this.runRemoval(executionId, by)
+      .catch((err) => console.error('Falha inesperada na remoção de bloqueio:', err))
+      .finally(() => this.removalsInFlight.delete(executionId));
+    this.removalsInFlight.set(executionId, attempt);
+    return attempt;
+  }
+
+  private async runRemoval(executionId: string, by: Actor): Promise<void> {
+    const findPending = () =>
+      this.state.executions.find((e) => e.id === executionId && e.status === 'removal_pending');
+    const exec = findPending();
+    // A rule could still appear after this attempt, so the next tick tries again.
+    if (!exec || this.isApplying(executionId)) return;
+
+    exec.removalAttempts = (exec.removalAttempts ?? 0) + 1;
+    exec.nextRemovalAt = new Date(Date.now() + REMOVAL_RETRY_MS).toISOString();
+    this.notify();
+
+    const before = exec.gatewayResults ?? [];
+    const getCredential = (id: string) => this.getCredential(id);
+    const after = isDnsBlock(exec)
+      ? await Promise.all(before.map((result) => this.removeDnsRule(exec, result)))
+      : await rollbackFirewallRuleLive(
+          this.state.integrations,
+          {
+            executionId: exec.id,
+            targetIp: exec.targetIp,
+            persistentUci: exec.persistentUci,
+            gatewayResults: before,
+          },
+          getCredential,
+        );
+
+    // An administrator may have closed the block, or a gateway sync may have re-applied its rule.
+    if (findPending() !== exec) return;
+    if (exec.gatewayResults === before && !this.isApplying(executionId)) exec.gatewayResults = after;
+
+    const unconfirmed = (exec.gatewayResults ?? []).filter(needsRemoval);
+    // With no recorded target, nothing can confirm the removal.
+    if (exec.gatewayResults?.length && unconfirmed.length === 0) {
+      this.finishRemoval(exec, exec.removalReason ?? 'rolled_back', by);
+    } else {
+      exec.nextRemovalAt = new Date(Date.now() + REMOVAL_RETRY_MS).toISOString();
+      exec.verificationDetail =
+        unconfirmed.length > 0
+          ? `Remoção ainda não confirmada em: ${unconfirmed.map((r) => r.gatewayName).join(', ')}.`
+          : 'Nenhum gateway registrado pode confirmar a remoção. Verifique a regra manualmente.';
+    }
+    this.notify();
+  }
+
+  private async removeDnsRule(
+    exec: ActionExecution,
+    result: GatewayEnforcementDetail,
+  ): Promise<GatewayEnforcementDetail> {
+    if (!needsRemoval(result)) return result;
+    const server = selectLiveDnsServers(this.state.integrations).find((s) => s.id === result.gatewayId);
+    if (!server) {
+      return { ...result, status: 'failed', detail: 'Servidor DNS não está mais configurado em modo API Real.' };
+    }
+    return removeTemporaryDnsBlock(
+      server,
+      exec.targetDomain ?? '',
+      result,
+      this.getCredential(server),
+    );
+  }
+
+  /** Sets the final status, and releases the related device, domain, router attempt and incident. */
+  private finishRemoval(exec: ActionExecution, reason: RemovalReason, by: Actor, closedManually = false): void {
+    const simulated = exec.enforcementMode !== 'live';
+    const wasApplied = exec.status !== 'awaiting_approval';
+    const unconfirmed = (exec.gatewayResults ?? []).filter(needsRemoval).map((r) => r.gatewayName);
+    exec.status = FINAL_STATUS[reason];
+    exec.rollbackAvailable = false;
+    exec.nextRemovalAt = undefined;
+    if (reason !== 'expired') exec.expiresAt = null;
+
+    if (wasApplied && reason !== 'apply_failed') this.releaseBlockedItems(exec, reason);
+
+    const cause = {
+      expired: `TTL de ${exec.ttlSeconds}s expirado`,
+      rolled_back: 'Rollback solicitado',
+      aborted_kill_switch: 'Interrompido pelo Kill Switch global',
+      apply_failed: 'Falha ao aplicar o bloqueio',
+    }[reason];
+    const outcome = closedManually
+      ? `limpeza confirmada manualmente por ${by.actor}, sem confirmação de: ${unconfirmed.join(', ') || 'nenhum serviço registrado'}`
+      : simulated
+        ? 'simulação encerrada, nenhuma regra real envolvida'
+        : exec.gatewayResults?.some((r) => r.status === 'rolled_back')
+          ? 'remoção confirmada em todos os serviços afetados'
+          : 'nenhuma regra criada pelo OpenShield';
+    exec.verificationDetail = `${cause}; ${outcome}.`;
+    this.addAudit({
+      eventType: closedManually
+        ? 'action.closed_manually'
+        : reason === 'expired'
+          ? 'action.expired'
+          : 'action.rolled_back',
+      ...by,
+      targetId: exec.id,
+      outcome: simulated ? 'simulated' : 'success',
+      detail: `"${exec.targetLabel}": ${exec.verificationDetail}`,
+    });
+  }
+
+  private releaseBlockedItems(exec: ActionExecution, reason: RemovalReason): void {
+    if (isFirewallBlock(exec) && exec.targetIp && this.listOutstandingBlocks({ ip: exec.targetIp }).length === 0) {
+      const ip = canonicalIp(exec.targetIp);
+      for (const dev of this.state.devices) {
+        if (dev.status === 'isolated' && canonicalIp(dev.ip) === ip) dev.status = 'attention';
+      }
+    }
+    if (isDnsBlock(exec) && exec.targetDomain && exec.enforcementMode === 'live') {
+      const domain = exec.targetDomain.trim().toLowerCase();
+      const ownerBlocks = exec.gatewayResults?.some((r) => r.status === 'applied' && r.ruleCreated === false);
+      for (const insight of this.state.dnsInsights) {
+        if (!ownerBlocks && insight.listStatus === 'blocked' && insight.domain.trim().toLowerCase() === domain) {
+          insight.listStatus = 'monitored';
         }
-        this.notify();
       }
-    } catch (err) {
-      const exec = this.state.executions.find((e) => e.id === item.execId);
-      if (exec) {
-        const msg = err instanceof Error ? err.message : 'erro desconhecido';
-        exec.verificationDetail = `${exec.verificationDetail} (Aviso rollback gateway: ${msg})`;
-        this.notify();
+    }
+    for (const attempt of this.state.routerAccessAttempts ?? []) {
+      if (attempt.linkedExecutionId === exec.id && attempt.status === 'blocked') {
+        attempt.status = 'observed';
+        attempt.blockedUntil = undefined;
       }
+    }
+    const incident = this.state.incidents.find((i) => i.id === exec.incidentId);
+    if (incident?.status === 'contained') {
+      incident.status = reason === 'expired' ? 'resolved' : 'investigating';
+    }
+  }
+
+  closeExecutionManually(executionId: string, confirmed: boolean): WorkspaceState {
+    this.assertCanMutate('admin');
+    if (!confirmed) {
+      throw new OpenShieldError('CONFIRMATION_REQUIRED', 400, 'Confirme que a regra foi removida manualmente.');
+    }
+    const exec = this.state.executions.find((e) => e.id === executionId);
+    if (!exec) throw new OpenShieldError('BLOCK_NOT_FOUND', 404, 'Bloqueio não encontrado.');
+    if (exec.status !== 'removal_pending') {
+      throw new OpenShieldError('BLOCK_NOT_PENDING', 409, 'Somente um bloqueio com remoção pendente pode ser encerrado.');
+    }
+    const by = this.currentActor();
+    exec.manuallyClosedBy = by.actor;
+    this.finishRemoval(exec, exec.removalReason ?? 'rolled_back', by, true);
+    this.notify();
+    return this.getState();
+  }
+
+  /**
+   * Applies a new or approved block. A live block is saved before any gateway or DNS server is
+   * contacted, and is verified only after one of them confirms it. Otherwise this throws, and the
+   * block is removed. Without a live target the block is simulated.
+   */
+  private async applyBlock(
+    exec: ActionExecution,
+    incident: Incident | undefined,
+    siteId: string | undefined,
+    intro: string,
+    onConfirmed: () => void = () => undefined,
+  ): Promise<void> {
+    const by = this.currentActor();
+    const isNew = !this.state.executions.includes(exec);
+    const save = (patch: Partial<ActionExecution>) => {
+      Object.assign(exec, patch);
+      if (isNew && !this.state.executions.includes(exec)) this.state.executions.unshift(exec);
+      this.notify();
+    };
+    const start = () => ({
+      expiresAt: new Date(Date.now() + exec.ttlSeconds * 1000).toISOString(),
+      rollbackAvailable: this.state.policies.find((p) => p.id === exec.policyId)?.rollbackSupported ?? true,
+    });
+
+    const dns = isDnsBlock(exec);
+    const targets = dns
+      ? exec.targetDomain ? selectLiveDnsServers(this.state.integrations) : []
+      : isFirewallBlock(exec) && exec.targetIp
+        ? selectLiveGatewayAdapters(this.state.integrations, siteId)
+        : [];
+    if (targets.length === 0) {
+      save({
+        ...start(),
+        status: 'verified',
+        enforcementMode: 'simulated',
+        gatewayResults: [],
+        verificationDetail: `${intro} Simulado: nenhum serviço em API Real para este bloqueio, e nenhuma regra real foi criada.`,
+      });
+      return;
+    }
+
+    if (!dns) assertValidIp(exec.targetIp ?? '');
+    const { maintenanceRuns } = this;
+    const target = dns ? { domain: exec.targetDomain } : { ip: exec.targetIp };
+    const key = dns ? `domain:${exec.targetDomain?.trim().toLowerCase()}` : `ip:${canonicalIp(exec.targetIp ?? '')}`;
+    const outstanding = this.listOutstandingBlocks(target).map((e) => e.id);
+    if (outstanding.length > 0 || this.reservedTargets.has(key)) {
+      throw new OpenShieldError(
+        'BLOCK_OUTSTANDING',
+        409,
+        `Já existe um bloqueio em andamento para ${exec.targetDomain && dns ? exec.targetDomain : exec.targetIp}.`,
+        outstanding,
+      );
+    }
+
+    // Reserved until the block is saved, so that simultaneous requests cannot both pass.
+    this.reservedTargets.add(key);
+    try {
+      if (!dns) {
+        await assertNotProtected(exec.targetIp ?? '', targets, selectLiveGatewayAdapters(this.state.integrations));
+        if (this.state.context.killSwitchActive) {
+          throw new Error('Kill Switch ativo: nenhum bloqueio foi aplicado.');
+        }
+        if (!isNew && (exec.status !== 'awaiting_approval' || !this.state.executions.includes(exec))) {
+          throw new Error('A execução não está mais aguardando aprovação.');
+        }
+      }
+      if (this.maintenanceActive || this.maintenanceRuns !== maintenanceRuns) {
+        throw new Error('Bloqueio não aplicado: há uma manutenção de serviços em andamento. Tente novamente.');
+      }
+      save({
+        ...start(),
+        status: 'applying',
+        enforcementMode: 'live',
+        persistentUci: dns ? undefined : Boolean(this.state.context.persistentUciFirewall),
+        gatewayResults: targets.map((t) => ({
+          gatewayId: t.id,
+          gatewayName: t.name,
+          enforcementMode: 'live',
+          status: 'pending',
+          detail: 'Aguardando resposta.',
+          ...(dns ? { ruleCreated: false } : {}),
+        })),
+        verificationDetail: `${intro} Aplicando; aguardando confirmação.`,
+      });
+    } finally {
+      this.reservedTargets.delete(key);
+    }
+
+    const results = await this.whileApplying(exec.id, async () => {
+      const applied = dns
+        ? await Promise.all(targets.map((server) => this.addDnsRule(exec, server)))
+        : await applyFirewallRuleLive(
+            targets,
+            {
+              executionId: exec.id,
+              targetIp: exec.targetIp,
+              actionType: exec.actionType as 'nftables_temp_drop' | 'isolate_iot_segment',
+              persistentUci: exec.persistentUci,
+            },
+            (id) => this.getCredential(id),
+          );
+      exec.gatewayResults = applied;
+      return applied;
+    });
+
+    const confirmed = results.filter((r) => r.status === 'applied');
+    const failures = results
+      .filter((r) => r.status !== 'applied')
+      .map((r) => `${r.gatewayName}: ${r.detail}`)
+      .join(' | ');
+    // Expiry, rollback or the kill switch may have ended the block during the apply.
+    const ended = exec.status !== 'applying';
+    if (ended || confirmed.length === 0) {
+      this.beginRemoval(exec, 'apply_failed', by);
+      this.notify();
+      void this.attemptRemoval(exec.id, by);
+      throw new Error(
+        ended
+          ? 'O bloqueio foi encerrado enquanto era aplicado, e a regra está sendo removida.'
+          : `Nenhum serviço confirmou o bloqueio. ${failures}`,
+      );
+    }
+
+    if (incident) incident.status = 'contained';
+    if (dns) {
+      const domain = exec.targetDomain?.trim().toLowerCase();
+      for (const insight of this.state.dnsInsights) {
+        if (insight.domain.trim().toLowerCase() === domain) insight.listStatus = 'blocked';
+      }
+    } else {
+      const ip = canonicalIp(exec.targetIp ?? '');
+      const device = this.state.devices.find((d) => canonicalIp(d.ip) === ip);
+      if (device && device.deviceType !== 'router') device.status = 'isolated';
+    }
+    onConfirmed();
+    save({
+      status: 'verified',
+      ruleRef: confirmed.map((r) => r.ruleRef).filter(Boolean).join(' + ') || undefined,
+      verificationDetail:
+        `${intro} Confirmado em ${confirmed.length}/${results.length} serviço(s): ` +
+        `${confirmed.map((r) => r.gatewayName).join(', ')}.${failures ? ` Falhas: ${failures}.` : ''} ` +
+        `Expiração automática em ${exec.ttlSeconds}s.`,
+    });
+  }
+
+  private addDnsRule(exec: ActionExecution, server: IntegrationAdapter): Promise<GatewayEnforcementDetail> {
+    return addTemporaryDnsBlock(
+      server,
+      exec.targetDomain ?? '',
+      this.getCredential(server),
+      () => {
+        if (exec.status !== 'applying') throw new Error('O bloqueio terminou antes da gravação da regra.');
+        exec.gatewayResults = exec.gatewayResults?.map((r) =>
+          r.gatewayId === server.id ? { ...r, ruleCreated: true } : r,
+        );
+        this.notify();
+      },
+    );
+  }
+
+  private isApplying(executionId: string): boolean {
+    return [...this.appliesInFlight].some((apply) => apply.executionId === executionId);
+  }
+
+  private async whileApplying<T>(executionId: string, run: () => Promise<T>): Promise<T> {
+    const apply = { executionId };
+    this.appliesInFlight.add(apply);
+    try {
+      return await run();
+    } finally {
+      this.appliesInFlight.delete(apply);
     }
   }
 
@@ -783,7 +1159,7 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  updateIntegrationConfig(
+  async updateIntegrationConfig(
     id: string,
     patch: {
       name?: string;
@@ -796,28 +1172,58 @@ export class OpenShieldStore {
       secret?: string;
       clearSecret?: boolean;
     },
-  ): WorkspaceState {
+  ): Promise<WorkspaceState> {
     this.assertCanMutate('operator');
     const adapter = this.state.integrations.find((item) => item.id === id);
     if (!adapter) {
       throw new Error(`Serviço "${id}" não encontrado.`);
     }
+    const url = patch.liveEndpointUrl?.trim() ?? adapter.liveEndpointUrl;
+    if (patch.mode === 'live' && !/^https?:\/\//i.test(url)) {
+      throw new Error('Preencha uma URL HTTP/HTTPS válida antes de salvar o serviço em modo API Real.');
+    }
+    const apply = () => this.applyIntegrationConfig(adapter, patch);
+    const losesAccess =
+      patch.clearSecret ||
+      !isSameDestination(adapter.liveEndpointUrl, url) ||
+      (adapter.mode === 'live' && patch.mode !== undefined && patch.mode !== 'live');
+    return losesAccess ? this.runMaintenance(id, apply) : apply();
+  }
+
+  /** Sets a service URL. A saved credential never follows the service to another destination. */
+  private setServiceUrl(adapter: IntegrationAdapter, url: string): boolean {
+    const moved = !isSameDestination(adapter.liveEndpointUrl, url);
+    adapter.liveEndpointUrl = url;
+    if (moved) this.forgetCredential(adapter.id, adapter);
+    return moved;
+  }
+
+  private forgetCredential(credentialId: string, owner: { name: string; usernameHint?: string }): void {
+    owner.usernameHint = undefined;
+    if (!this.persistence.getServiceCredential(credentialId)) return;
+    this.persistence.deleteServiceCredential(credentialId);
+    this.addAudit({
+      eventType: 'credentials.updated',
+      ...this.currentActor(),
+      targetId: credentialId,
+      outcome: 'success',
+      detail: `Credencial salva de "${owner.name}" apagada porque o destino mudou.`,
+    });
+  }
+
+  private applyIntegrationConfig(
+    adapter: IntegrationAdapter,
+    patch: Parameters<OpenShieldStore['updateIntegrationConfig']>[1],
+  ): WorkspaceState {
 
     if (patch.name !== undefined && patch.name.trim()) {
       adapter.name = patch.name.trim();
     }
-    if (patch.liveEndpointUrl !== undefined) {
-      adapter.liveEndpointUrl = patch.liveEndpointUrl.trim();
-    }
+    const moved = patch.liveEndpointUrl !== undefined && this.setServiceUrl(adapter, patch.liveEndpointUrl.trim());
     if (patch.siteId !== undefined && patch.siteId.trim()) {
       adapter.siteId = patch.siteId.trim();
     }
-    if (patch.mode !== undefined) {
-      if (patch.mode === 'live' && (!adapter.liveEndpointUrl || !/^https?:\/\//i.test(adapter.liveEndpointUrl))) {
-        throw new Error('Preencha uma URL HTTP/HTTPS válida antes de salvar o serviço em modo API Real.');
-      }
-      adapter.mode = patch.mode;
-    }
+    if (patch.mode !== undefined) adapter.mode = patch.mode;
     if (patch.modelName !== undefined) {
       adapter.modelName = patch.modelName.trim() || undefined;
     }
@@ -836,7 +1242,7 @@ export class OpenShieldStore {
         outcome: 'success',
         detail: `Credenciais removidas do cofre do servidor para "${adapter.name}".`,
       });
-    } else if (patch.username !== undefined || (patch.secret !== undefined && patch.secret !== '')) {
+    } else if (patch.secret || (patch.username !== undefined && !moved)) {
       const existing = this.persistence.getServiceCredential(adapter.id);
       const nextUser = patch.username !== undefined ? patch.username.trim() : (existing?.username ?? '');
       const nextSecret = patch.secret !== undefined && patch.secret !== '' ? patch.secret : (existing?.secret ?? '');
@@ -864,13 +1270,18 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  removeIntegration(id: string): WorkspaceState {
+  async removeIntegration(id: string): Promise<WorkspaceState> {
     this.assertCanMutate('operator');
-    const idx = this.state.integrations.findIndex((i) => i.id === id);
-    if (idx < 0) {
+    const removed = this.state.integrations.find((i) => i.id === id);
+    if (!removed) {
       throw new Error(`Serviço "${id}" não encontrado.`);
     }
-    const [removed] = this.state.integrations.splice(idx, 1);
+    return this.runMaintenance(id, () => this.deleteIntegration(removed));
+  }
+
+  private deleteIntegration(removed: IntegrationAdapter): WorkspaceState {
+    const { id } = removed;
+    this.state.integrations = this.state.integrations.filter((i) => i !== removed);
     this.persistence.deleteServiceCredential(id);
     this.addAudit({
       eventType: 'integration.removed',
@@ -895,12 +1306,21 @@ export class OpenShieldStore {
       throw new Error(`Integração "${id}" não encontrada.`);
     }
 
-    if (liveEndpointUrl !== undefined) {
-      adapter.liveEndpointUrl = liveEndpointUrl.trim();
+    const url = liveEndpointUrl?.trim() ?? adapter.liveEndpointUrl;
+    if (mode !== 'mock' && !/^https?:\/\//i.test(url)) {
+      throw new Error('Configure uma URL HTTP/HTTPS válida na página Configurações antes de ativar API Real.');
+    }
+    const applyUrl = () => {
+      this.setServiceUrl(adapter, url);
+      if (mode === 'mock') adapter.mode = 'mock';
+    };
+    if (!isSameDestination(adapter.liveEndpointUrl, url) || (adapter.mode === 'live' && mode === 'mock')) {
+      await this.runMaintenance(id, applyUrl);
+    } else {
+      applyUrl();
     }
 
     if (mode === 'mock') {
-      adapter.mode = 'mock';
       adapter.status = this.state.context.nodeAvailable ? 'connected' : 'stale';
       adapter.lastHeartbeatAt = new Date().toISOString();
       adapter.lastLiveCheckMessage = 'Operando via simulador determinístico de contratos v1.';
@@ -914,11 +1334,6 @@ export class OpenShieldStore {
       });
       this.notify();
       return { state: this.getState(), diagnostic: adapter.lastLiveCheckMessage };
-    }
-
-    const url = adapter.liveEndpointUrl;
-    if (!url || !/^https?:\/\//i.test(url)) {
-      throw new Error('Configure uma URL HTTP/HTTPS válida na página Configurações antes de ativar API Real.');
     }
 
     const startedAt = Date.now();
@@ -1417,7 +1832,7 @@ export class OpenShieldStore {
       return { result, state: this.getState() };
     }
 
-    const cred = this.persistence.getServiceCredential(adapter.id);
+    const cred = this.getCredential(adapter);
     let ingested = 0;
     let discovered = 0;
     let message = '';
@@ -1448,8 +1863,9 @@ export class OpenShieldStore {
       const rec = await reconcileGatewayFirewallRulesLive(
         adapter,
         siteExecutions,
-        (id) => this.persistence.getServiceCredential(id),
+        (id) => this.getCredential(id),
         Boolean(this.state.context.persistentUciFirewall),
+        (id, run) => this.whileApplying(id, run),
       );
       if (rec.reappliedExecutionIds.length > 0) {
         this.addAudit({
@@ -1473,8 +1889,8 @@ export class OpenShieldStore {
           : '';
       message = `OpenWrt/Node real sincronizado: ${owrt.boardInfo.model} (${discovered} dispositivo(s), ${ingested} evento(s)${logSuffix}${recSuffix}).`;
     } else if (adapter.kind === 'opnsense-api') {
-      const key = cred?.username || process.env.OPENSHIELD_OPNSENSE_KEY || '';
-      const secret = cred?.secret || process.env.OPENSHIELD_OPNSENSE_SECRET || '';
+      const key = cred.username;
+      const secret = cred.secret;
       const headers: Record<string, string> = {};
       if (key && secret) {
         headers.Authorization = `Basic ${Buffer.from(`${key}:${secret}`).toString('base64')}`;
@@ -1494,7 +1910,9 @@ export class OpenShieldStore {
       const rec = await reconcileGatewayFirewallRulesLive(
         adapter,
         siteExecutions,
-        (id) => this.persistence.getServiceCredential(id),
+        (id) => this.getCredential(id),
+        false,
+        (id, run) => this.whileApplying(id, run),
       );
       if (rec.reappliedExecutionIds.length > 0) {
         this.addAudit({
@@ -2500,59 +2918,40 @@ export class OpenShieldStore {
       this.state.incidents.unshift(incident);
     }
 
-    const persistentUci = Boolean(this.state.context.persistentUciFirewall);
-    const fwRes = await applyFirewallRuleLive(
-      this.state.integrations,
-      {
-        executionId,
-        targetIp: attempt.srcIp,
-        actionType: 'nftables_temp_drop',
-        persistentUci,
-      },
-      (id) => this.persistence.getServiceCredential(id),
-      attempt.siteId,
-    );
-
-    const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+    const by = this.currentActor();
     const execution: ActionExecution = {
       id: executionId,
       incidentId: incident.id,
       policyId: 'pol-iot-quarantine',
       targetLabel: `Roteador (${attempt.service.toUpperCase()}) · Drop ${attempt.srcIp}`,
       targetIp: attempt.srcIp,
-      enforcementMode: fwRes.enforcementMode,
-      ruleRef: fwRes.ruleRef,
-      gatewayResults: fwRes.gatewayResults,
-      persistentUci,
       actionType: 'nftables_temp_drop',
       autonomyLevel: this.state.context.globalAutonomy === 'L3' ? 'L3' : 'L2',
-      status: 'verified',
+      status: 'applying',
       ttlSeconds: ttl,
-      expiresAt,
-      executedBy: this.currentActor().actor,
-      verificationDetail: `${fwRes.detail} Expiração automática agendada em ${ttl}s.`,
+      expiresAt: null,
+      executedBy: by.actor,
+      verificationDetail: '',
       rollbackAvailable: true,
       createdAt: new Date().toISOString(),
     };
-
-    this.state.executions.unshift(execution);
-    incident.status = 'contained';
-    attempt.status = 'blocked';
-    attempt.blockedUntil = expiresAt;
+    await this.applyBlock(execution, incident, attempt.siteId, 'Bloqueio solicitado pelo operador.', () => {
+      attempt.status = 'blocked';
+      attempt.blockedUntil = execution.expiresAt ?? undefined;
+    });
     attempt.linkedExecutionId = execution.id;
     attempt.linkedIncidentId = incident.id;
 
     this.addAudit({
       eventType: 'router_access.blocked',
-      actor: this.currentActor().actor,
-      role: this.currentActor().role,
+      ...by,
       targetId: attempt.srcIp,
-      outcome: fwRes.enforcementMode === 'live' ? 'success' : 'simulated',
-      detail: `IP ${attempt.srcIp} bloqueado (${attempt.service.toUpperCase()}, TTL ${ttl}s, modo ${fwRes.enforcementMode}): ${fwRes.detail}`,
+      outcome: execution.enforcementMode === 'live' ? 'success' : 'simulated',
+      detail: `IP ${attempt.srcIp} (${attempt.service.toUpperCase()}, TTL ${ttl}s): ${execution.verificationDetail}`,
     });
 
     this.notify();
-    return { execution, state: this.getState() };
+    return { execution: structuredClone(execution), state: this.getState() };
   }
 
   updateRouterAccessStatus(
@@ -2575,45 +2974,6 @@ export class OpenShieldStore {
     });
     this.notify();
     return this.getState();
-  }
-
-  private async applyDnsRuleToLiveAdapters(
-    domain: string,
-    listStatus: DnsInsight['listStatus'],
-  ): Promise<{ notes: string[]; errors: string[] }> {
-    const liveDnsAdapters = this.state.integrations.filter(
-      (a) => a.domain === 'dns' && a.mode === 'live',
-    );
-    const notes: string[] = [];
-    const errors: string[] = [];
-
-    for (const dnsAdapter of liveDnsAdapters) {
-      try {
-        const cred = this.persistence.getServiceCredential(dnsAdapter.id);
-        const note = await pushDnsRuleLive(
-          dnsAdapter.kind,
-          dnsAdapter.name,
-          dnsAdapter.liveEndpointUrl,
-          domain,
-          listStatus,
-          { username: cred?.username, secret: cred?.secret },
-        );
-        notes.push(note);
-      } catch (err) {
-        errors.push(
-          `${dnsAdapter.name}: ${err instanceof Error ? err.message : 'erro ao aplicar regra'}`,
-        );
-      }
-    }
-
-    const domLow = domain.trim().toLowerCase();
-    for (const d of this.state.dnsInsights) {
-      if (d.domain.trim().toLowerCase() === domLow) {
-        d.listStatus = listStatus;
-      }
-    }
-
-    return { notes, errors };
   }
 
   async addDnsInsight(input: {
@@ -2640,13 +3000,14 @@ export class OpenShieldStore {
           : 'Serviço Local');
     const hostname = input.deviceHostname?.trim() || 'manual-lan';
 
+    this.assertManualDnsChange(normalized, listStatus);
     let syncNotes: string[] = [];
     if (listStatus !== 'monitored') {
       const liveDnsAdapters = this.state.integrations.filter(
         (a) => a.domain === 'dns' && a.mode === 'live',
       );
       for (const dnsAdapter of liveDnsAdapters) {
-        const cred = this.persistence.getServiceCredential(dnsAdapter.id);
+        const cred = this.getCredential(dnsAdapter);
         const note = await pushDnsRuleLive(
           dnsAdapter.kind,
           dnsAdapter.name,
@@ -2708,13 +3069,14 @@ export class OpenShieldStore {
       throw new Error('Domínio DNS não encontrado.');
     }
 
+    this.assertManualDnsChange(item.domain, listStatus);
     const liveDnsAdapters = this.state.integrations.filter(
       (a) => a.domain === 'dns' && a.mode === 'live',
     );
     const syncNotes: string[] = [];
 
     for (const dnsAdapter of liveDnsAdapters) {
-      const cred = this.persistence.getServiceCredential(dnsAdapter.id);
+      const cred = this.getCredential(dnsAdapter);
       const note = await pushDnsRuleLive(
         dnsAdapter.kind,
         dnsAdapter.name,
@@ -3065,55 +3427,7 @@ export class OpenShieldStore {
     const { targetIp, targetSegment } = this.resolveIncidentTargetIp(incident);
     const executionId = `act-${crypto.randomUUID().slice(0, 8)}`;
 
-    let status: ActionExecution['status'] = 'dry_run';
-    let expiresAt: string | null = null;
-    let enforcementMode: ActionExecution['enforcementMode'] = 'simulated';
-    let ruleRef: string | undefined;
-    let gatewayResults: ActionExecution['gatewayResults'];
-    const persistentUci = Boolean(this.state.context.persistentUciFirewall);
-    let verificationDetail =
-      'Modo L0 (Observar): simulação concluída sem alterar firewall, DNS ou encaminhamento.';
-
-    if (effectiveLevel === 'L3') {
-      status = 'awaiting_approval';
-      verificationDetail =
-        'Aguardando aprovação humana explícita (L3) antes de aplicar contenção no adaptador.';
-    } else if (effectiveLevel === 'L1' || effectiveLevel === 'L2') {
-      status = 'verified';
-      expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
-      let liveNote = '';
-      if (actionType === 'dns_block_domain' && targetDomain) {
-        const res = await this.applyDnsRuleToLiveAdapters(targetDomain, 'blocked');
-        if (res.notes.length > 0) {
-          enforcementMode = 'live';
-          liveNote = ` Sincronizado em DNS real: ${res.notes.join(' · ')}.`;
-        } else if (res.errors.length > 0) {
-          liveNote = ` Aviso DNS real: ${res.errors.join(' · ')}.`;
-        }
-      } else if (actionType === 'nftables_temp_drop' || actionType === 'isolate_iot_segment') {
-        const fwRes = await applyFirewallRuleLive(
-          this.state.integrations,
-          { executionId, targetIp, actionType, persistentUci },
-          (id) => this.persistence.getServiceCredential(id),
-          incident.siteId,
-        );
-        enforcementMode = fwRes.enforcementMode;
-        ruleRef = fwRes.ruleRef;
-        gatewayResults = fwRes.gatewayResults;
-        liveNote = ` ${fwRes.detail}`;
-        if (fwRes.enforcementMode === 'live' && targetIp) {
-          const dev = this.state.devices.find(
-            (d) => d.id === incident.deviceId || normalizeIpAddress(d.ip) === normalizeIpAddress(targetIp),
-          );
-          if (dev && dev.deviceType !== 'router') {
-            dev.status = 'isolated';
-          }
-        }
-      }
-      verificationDetail = `Ação ${effectiveLevel} aplicada (${enforcementMode === 'live' ? 'Gateway Real' : 'Simulado'}) e verificada via verify_action. Expiração automática agendada em ${ttl}s.${liveNote}`;
-      incident.status = 'contained';
-    }
-
+    const needsApproval = effectiveLevel === 'L3';
     const execution: ActionExecution = {
       id: executionId,
       incidentId: incident.id,
@@ -3126,36 +3440,36 @@ export class OpenShieldStore {
       targetDomain,
       targetIp,
       targetSegment,
-      enforcementMode,
-      ruleRef,
-      gatewayResults,
-      persistentUci:
-        actionType === 'nftables_temp_drop' || actionType === 'isolate_iot_segment'
-          ? persistentUci
-          : undefined,
+      enforcementMode: 'simulated',
       actionType,
       autonomyLevel: effectiveLevel,
-      status,
+      status: needsApproval ? 'awaiting_approval' : 'dry_run',
       ttlSeconds: ttl,
-      expiresAt,
+      expiresAt: null,
       executedBy: this.currentActor().actor,
-      verificationDetail,
-      rollbackAvailable: status === 'verified' && policy.rollbackSupported,
+      verificationDetail: needsApproval
+        ? 'Aguardando aprovação humana explícita (L3) antes de aplicar contenção no adaptador.'
+        : 'Modo L0 (Observar): simulação concluída sem alterar firewall, DNS ou encaminhamento.',
+      rollbackAvailable: false,
       createdAt: new Date().toISOString(),
     };
 
-    this.state.executions.unshift(execution);
+    if (effectiveLevel === 'L1' || effectiveLevel === 'L2') {
+      await this.applyBlock(execution, incident, incident.siteId, `Ação ${effectiveLevel}.`);
+    } else {
+      this.state.executions.unshift(execution);
+    }
     this.addAudit({
       eventType: effectiveLevel === 'L0' ? 'action.proposed' : 'action.executed',
       actor: this.currentActor().actor,
       role: this.currentActor().role,
       targetId: execution.id,
-      outcome: effectiveLevel === 'L0' || enforcementMode === 'simulated' ? 'simulated' : 'success',
+      outcome: execution.enforcementMode === 'simulated' ? 'simulated' : 'success',
       detail: `${execution.verificationDetail} (Política: ${policy.name})`,
     });
 
     this.notify();
-    return { execution, state: this.getState() };
+    return { execution: structuredClone(execution), state: this.getState() };
   }
 
   async approveL3Execution(executionId: string): Promise<WorkspaceState> {
@@ -3169,51 +3483,7 @@ export class OpenShieldStore {
     }
 
     const inc = this.state.incidents.find((i) => i.id === exec.incidentId);
-    let liveNote = '';
-    if (exec.actionType === 'dns_block_domain' && exec.targetDomain) {
-      const res = await this.applyDnsRuleToLiveAdapters(exec.targetDomain, 'blocked');
-      if (res.notes.length > 0) {
-        exec.enforcementMode = 'live';
-        liveNote = ` (${res.notes.join(' · ')})`;
-      } else {
-        exec.enforcementMode = 'simulated';
-      }
-    } else if (exec.actionType === 'nftables_temp_drop' || exec.actionType === 'isolate_iot_segment') {
-      const persistentUci = Boolean(this.state.context.persistentUciFirewall);
-      const fwRes = await applyFirewallRuleLive(
-        this.state.integrations,
-        {
-          executionId: exec.id,
-          targetIp: exec.targetIp,
-          actionType: exec.actionType,
-          persistentUci,
-        },
-        (id) => this.persistence.getServiceCredential(id),
-        inc?.siteId,
-      );
-      exec.enforcementMode = fwRes.enforcementMode;
-      exec.ruleRef = fwRes.ruleRef;
-      exec.gatewayResults = fwRes.gatewayResults;
-      exec.persistentUci = persistentUci;
-      liveNote = ` (${fwRes.detail})`;
-      if (fwRes.enforcementMode === 'live' && exec.targetIp) {
-        const dev = this.state.devices.find(
-          (d) => d.id === inc?.deviceId || normalizeIpAddress(d.ip) === normalizeIpAddress(exec.targetIp ?? ''),
-        );
-        if (dev && dev.deviceType !== 'router') {
-          dev.status = 'isolated';
-        }
-      }
-    }
-
-    exec.status = 'verified';
-    exec.expiresAt = new Date(Date.now() + exec.ttlSeconds * 1000).toISOString();
-    exec.rollbackAvailable = true;
-    exec.verificationDetail = `Aprovado por ${this.currentActor().actor}; regra verificada (${exec.enforcementMode === 'live' ? 'Gateway Real' : 'Simulado'}) com TTL de ${exec.ttlSeconds}s.${liveNote}`;
-
-    if (inc) {
-      inc.status = 'contained';
-    }
+    await this.applyBlock(exec, inc, inc?.siteId, `Aprovado por ${this.currentActor().actor}.`);
 
     this.addAudit({
       eventType: 'action.approved',
@@ -3221,7 +3491,7 @@ export class OpenShieldStore {
       role: this.currentActor().role,
       targetId: exec.id,
       outcome: exec.enforcementMode === 'live' ? 'success' : 'simulated',
-      detail: `Ação L3 "${exec.targetLabel}" aprovada e verificada com sucesso.${liveNote}`,
+      detail: `Ação L3 "${exec.targetLabel}": ${exec.verificationDetail}`,
     });
     this.notify();
     return this.getState();
@@ -3234,68 +3504,10 @@ export class OpenShieldStore {
       throw new Error('Esta execução não possui rollback disponível no momento.');
     }
 
-    const inc = this.state.incidents.find((i) => i.id === exec.incidentId);
-    let liveNote = '';
-    if (exec.actionType === 'dns_block_domain' && exec.targetDomain) {
-      const res = await this.applyDnsRuleToLiveAdapters(exec.targetDomain, 'monitored');
-      if (res.notes.length > 0) {
-        liveNote = ` Revertido em DNS real: ${res.notes.join(' · ')}.`;
-      } else if (res.errors.length > 0) {
-        liveNote = ` Aviso ao reverter DNS: ${res.errors.join(' · ')}.`;
-      }
-    } else if (exec.actionType === 'nftables_temp_drop' || exec.actionType === 'isolate_iot_segment') {
-      const fwRes = await rollbackFirewallRuleLive(
-        this.state.integrations,
-        {
-          executionId: exec.id,
-          targetIp: exec.targetIp,
-          ruleRef: exec.ruleRef,
-          enforcementMode: exec.enforcementMode,
-          persistentUci: exec.persistentUci,
-          gatewayResults: exec.gatewayResults,
-        },
-        (id) => this.persistence.getServiceCredential(id),
-        inc?.siteId,
-      );
-      liveNote = ` ${fwRes.detail}`;
-      if (fwRes.gatewayResults) {
-        exec.gatewayResults = fwRes.gatewayResults;
-      }
-      if (exec.targetIp) {
-        const dev = this.state.devices.find(
-          (d) => normalizeIpAddress(d.ip) === normalizeIpAddress(exec.targetIp ?? ''),
-        );
-        if (dev && dev.status === 'isolated') {
-          dev.status = 'attention';
-        }
-      }
-    }
-
-    for (const attempt of this.state.routerAccessAttempts ?? []) {
-      if (attempt.linkedExecutionId === exec.id && attempt.status === 'blocked') {
-        attempt.status = 'observed';
-        attempt.blockedUntil = undefined;
-      }
-    }
-
-    exec.status = 'rolled_back';
-    exec.rollbackAvailable = false;
-    exec.expiresAt = null;
-    exec.verificationDetail = `Rollback executado por ${this.currentActor().actor} e verificado no adaptador.${liveNote}`;
-
-    if (inc && inc.status === 'contained') {
-      inc.status = 'investigating';
-    }
-
-    this.addAudit({
-      eventType: 'action.rolled_back',
-      actor: this.currentActor().actor,
-      role: this.currentActor().role,
-      targetId: exec.id,
-      outcome: 'success',
-      detail: `Rollback concluído para "${exec.targetLabel}".${liveNote}`,
-    });
+    const by = this.currentActor();
+    this.beginRemoval(exec, 'rolled_back', by);
     this.notify();
+    await this.attemptRemoval(exec.id, by);
     return this.getState();
   }
 
@@ -3304,67 +3516,18 @@ export class OpenShieldStore {
       this.assertCanMutate('operator');
       this.state.context.killSwitchActive = true;
       this.state.context.globalAutonomy = 'L0';
-      let abortedCount = 0;
-
-      for (const exec of this.state.executions) {
-        if (
-          exec.status === 'active' ||
-          exec.status === 'verified' ||
-          exec.status === 'awaiting_approval'
-        ) {
-          let rollbackNote = '';
-          if (exec.actionType === 'dns_block_domain' && exec.targetDomain && exec.status !== 'awaiting_approval') {
-            await this.applyDnsRuleToLiveAdapters(exec.targetDomain, 'monitored');
-          } else if (
-            (exec.actionType === 'nftables_temp_drop' || exec.actionType === 'isolate_iot_segment') &&
-            exec.status !== 'awaiting_approval'
-          ) {
-            const inc = this.state.incidents.find((i) => i.id === exec.incidentId);
-            try {
-              const fwRes = await rollbackFirewallRuleLive(
-                this.state.integrations,
-                {
-                  executionId: exec.id,
-                  targetIp: exec.targetIp,
-                  ruleRef: exec.ruleRef,
-                  enforcementMode: exec.enforcementMode,
-                  persistentUci: exec.persistentUci,
-                  gatewayResults: exec.gatewayResults,
-                },
-                (id) => this.persistence.getServiceCredential(id),
-                inc?.siteId,
-              );
-              rollbackNote = ` (${fwRes.detail})`;
-              if (fwRes.gatewayResults) {
-                exec.gatewayResults = fwRes.gatewayResults;
-              }
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : 'gateway offline';
-              rollbackNote = ` (Aviso rollback gateway: ${msg})`;
-            }
-            if (exec.targetIp) {
-              const dev = this.state.devices.find(
-                (d) => normalizeIpAddress(d.ip) === normalizeIpAddress(exec.targetIp ?? ''),
-              );
-              if (dev && dev.status === 'isolated') {
-                dev.status = 'attention';
-              }
-            }
-          }
-          for (const attempt of this.state.routerAccessAttempts ?? []) {
-            if (attempt.linkedExecutionId === exec.id && attempt.status === 'blocked') {
-              attempt.status = 'observed';
-              attempt.blockedUntil = undefined;
-            }
-          }
-          exec.status = 'aborted_kill_switch';
-          exec.rollbackAvailable = false;
-          exec.expiresAt = null;
-          exec.verificationDetail =
-            `Interrompido pelo Kill Switch global; contenção temporária revertida e encaminhamento preservado.${rollbackNote}`;
-          abortedCount += 1;
-        }
+      const by = this.currentActor();
+      const affected = this.state.executions.filter((e) =>
+        ['awaiting_approval', 'applying', 'active', 'verified', 'removal_pending'].includes(e.status),
+      );
+      for (const exec of affected) {
+        if (exec.status === 'awaiting_approval') this.finishRemoval(exec, 'aborted_kill_switch', by);
+        else this.beginRemoval(exec, 'aborted_kill_switch', by);
       }
+      const pending = affected.filter((e) => e.status === 'removal_pending');
+      // Not awaited: an offline gateway or DNS server must not delay the kill switch.
+      for (const exec of pending) void this.attemptRemoval(exec.id, by);
+      const summary = `${affected.length - pending.length} ação(ões) encerrada(s) e ${pending.length} bloqueio(s) real(is) em remoção, pendente(s) de confirmação`;
 
       this.addAudit({
         eventType: 'kill_switch.triggered',
@@ -3372,7 +3535,7 @@ export class OpenShieldStore {
         role: this.currentActor().role,
         targetId: 'global-kill-switch',
         outcome: 'success',
-        detail: `Parada de Emergência acionada: ${abortedCount} ação(ões) revertidas, autonomia travada em L0. Tráfego do gateway preservado.`,
+        detail: `Parada de Emergência acionada: ${summary}; autonomia travada em L0. Tráfego do gateway preservado.`,
       });
 
       void this.dispatchAlertToDestinations(
@@ -3380,7 +3543,7 @@ export class OpenShieldStore {
           trigger: 'kill_switch',
           severity: 'critical',
           title: 'Parada de Emergência (Kill Switch) Acionada',
-          summary: `Kill Switch ativado por ${this.currentActor().actor}. ${abortedCount} ação(ões) revertidas e autonomia travada em L0.`,
+          summary: `Kill Switch ativado por ${this.currentActor().actor}. ${summary}; autonomia travada em L0.`,
           source: 'kill-switch',
           occurredAt: new Date().toISOString(),
         },
@@ -3587,6 +3750,7 @@ export class OpenShieldStore {
     if (!dest) {
       throw new Error(`Destino de notificação "${id}" não encontrado.`);
     }
+    const before = { ...dest };
 
     if (patch.name !== undefined && patch.name.trim()) dest.name = patch.name.trim();
     if (typeof patch.enabled === 'boolean') dest.enabled = patch.enabled;
@@ -3610,10 +3774,12 @@ export class OpenShieldStore {
     if (patch.webhookMethod) dest.webhookMethod = patch.webhookMethod;
     if (patch.webhookFormat) dest.webhookFormat = patch.webhookFormat;
 
+    const moved = !isSameAlertDestination(before, dest);
+    if (moved) this.forgetCredential(`notif:${id}`, dest);
     if (patch.clearSecret) {
       this.persistence.deleteServiceCredential(`notif:${id}`);
       dest.usernameHint = undefined;
-    } else if (patch.username !== undefined || (patch.secret !== undefined && patch.secret !== '')) {
+    } else if (patch.secret || (patch.username !== undefined && !moved)) {
       const existing = this.persistence.getServiceCredential(`notif:${id}`);
       const nextUser = patch.username !== undefined ? patch.username.trim() : (existing?.username ?? '');
       const nextSecret =
@@ -3823,7 +3989,7 @@ export class OpenShieldStore {
     };
   }
 
-  restoreSanitizedBackup(payload: {
+  async restoreSanitizedBackup(payload: {
     version?: string;
     context?: {
       profile?: OperatingContext['profile'];
@@ -3836,7 +4002,7 @@ export class OpenShieldStore {
     devices?: NetworkDevice[];
     policies?: PolicyRule[];
     dnsInsights?: DnsInsight[];
-  }): WorkspaceState {
+  }): Promise<WorkspaceState> {
     this.assertCanMutate('admin');
     if (payload.version !== 'openshield.backup.v1') {
       throw new Error('Arquivo de backup inválido: versão esperada openshield.backup.v1.');
@@ -3844,6 +4010,10 @@ export class OpenShieldStore {
     if (!Array.isArray(payload.integrations) || !Array.isArray(payload.devices)) {
       throw new Error('Estrutura de backup inválida: listas de integrações e dispositivos ausentes.');
     }
+    return this.runMaintenance(undefined, () => this.applyBackup(payload));
+  }
+
+  private applyBackup(payload: Parameters<OpenShieldStore['restoreSanitizedBackup']>[0]): WorkspaceState {
 
     if (payload.context?.sites && payload.context.sites.length > 0) {
       this.state.context.sites = payload.context.sites.map((s) => ({
@@ -3864,7 +4034,8 @@ export class OpenShieldStore {
       this.state.context.cloudAiOptIn = payload.context.cloudAiOptIn;
     }
 
-    this.state.integrations = payload.integrations.map((raw) => {
+    const previous = this.state.integrations;
+    this.state.integrations = (payload.integrations ?? []).map((raw) => {
       const sanitized: Record<string, unknown> = { ...raw };
       delete sanitized.secret;
       delete sanitized.password;
@@ -3874,8 +4045,17 @@ export class OpenShieldStore {
       delete sanitized.usernameHint;
       return sanitized as unknown as IntegrationAdapter;
     });
+    for (const service of [...previous, ...this.state.integrations]) {
+      const before = previous.find((i) => i.id === service.id);
+      const after = this.state.integrations.filter((i) => i.id === service.id);
+      const kept =
+        before !== undefined &&
+        after.length > 0 &&
+        after.every((i) => isSameDestination(before.liveEndpointUrl, String(i.liveEndpointUrl ?? '')));
+      if (!kept) this.forgetCredential(service.id, service);
+    }
 
-    this.state.devices = structuredClone(payload.devices);
+    this.state.devices = structuredClone(payload.devices ?? []);
     if (Array.isArray(payload.policies) && payload.policies.length > 0) {
       this.state.policies = structuredClone(payload.policies);
     }
@@ -3895,8 +4075,12 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  loadDemoScenario(): WorkspaceState {
+  async loadDemoScenario(): Promise<WorkspaceState> {
     this.assertCanMutate('operator');
+    return this.runMaintenance(undefined, () => this.applyLoadDemoScenario());
+  }
+
+  private applyLoadDemoScenario(): WorkspaceState {
     this.persistence.clearAllCredentials();
     this.persistence.clearEventsStore();
     const demo = this.createDemoState();
@@ -3919,8 +4103,12 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  resetWorkspace(): WorkspaceState {
+  async resetWorkspace(): Promise<WorkspaceState> {
     this.assertCanMutate('operator');
+    return this.runMaintenance(undefined, () => this.applyResetWorkspace());
+  }
+
+  private applyResetWorkspace(): WorkspaceState {
     this.persistence.clearAllCredentials();
     this.persistence.clearEventsStore();
     const clean = this.createInitialState();

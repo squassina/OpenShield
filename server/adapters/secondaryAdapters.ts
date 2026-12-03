@@ -109,7 +109,7 @@ export async function syncCrowdSecLive(
     cleanUrl.includes('/decisions') ? cleanUrl : `${cleanUrl}/v1/decisions/stream`;
 
   const headers: Record<string, string> = {};
-  const apiKey = credentials?.secret || process.env.OPENSHIELD_CROWDSEC_API_KEY || '';
+  const apiKey = credentials?.secret || '';
   if (apiKey) {
     headers['X-Api-Key'] = apiKey;
   }

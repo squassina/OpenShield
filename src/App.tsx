@@ -899,7 +899,7 @@ export default function App() {
                       ? t('toasts.eventCorrelated', { id: createdId })
                       : t('toasts.eventIngestedOk'),
                   );
-                  return res.state;
+                  return api.getState();
                 })
               }
               onTestBadProvenance={() =>
@@ -1066,11 +1066,23 @@ export default function App() {
                 )
               }
               onRollbackExecution={(id) =>
-                runAction(
-                  `rollback-${id}`,
-                  () => api.rollbackExecution(id),
-                  t('toasts.rollbackDone'),
-                )
+                runAction(`rollback-${id}`, async () => {
+                  const next = await api.rollbackExecution(id);
+                  const pending = next.executions.some((e) => e.id === id && e.status === 'removal_pending');
+                  showToast(
+                    pending ? 'error' : 'info',
+                    t(pending ? 'toasts.rollbackPending' : 'toasts.rollbackDone'),
+                  );
+                  return next;
+                })
+              }
+              canCloseExecutions={
+                authStatus?.authenticated && authStatus.user
+                  ? authStatus.user.role === 'admin'
+                  : !isBusiness || state.context.simulatedRole === 'admin'
+              }
+              onCloseExecution={(id) =>
+                runAction(`close-${id}`, () => api.closeExecution(id), t('toasts.blockClosed'))
               }
               onChangeAutonomy={handleAutonomyChange}
               onTogglePersistentUci={handleTogglePersistentUci}

@@ -201,12 +201,14 @@ export function IntegrationsView({
 
   const sampleCurl = `curl -X POST http://localhost:3000/api/v1/ingest/events \\
   -H "Content-Type: application/json" \\
+  -H "X-OpenShield-Ingest-Token: $OPENSHIELD_INGEST_TOKEN" \\
   -d '{"events":[{"schemaVersion":"openshield.event.v1","sourceIntegrationId":"suricata-lan","eventType":"ids.alert","severity":"high","deviceId":"dev-nas-01","summary":"SMB enumeration attempt detected on LAN","payload":{"dstPort":445,"proto":"TCP"}}]}'`;
 
   const openwrtGwId =
     state.integrations.find((a) => a.kind === 'openwrt-rpcd')?.id ?? 'openwrt-gw-1';
 
   const routerPushCmd = `logread -l 120 | curl -sS -X POST "http://<NODE_HOST>:3000/api/v1/ingest/router-logs?sourceIntegrationId=${openwrtGwId}" \\
+  -H "X-OpenShield-Ingest-Token: $OPENSHIELD_INGEST_TOKEN" \\
   -H "Content-Type: text/plain" --data-binary @-`;
 
   const rpcdAclSnippet = `{

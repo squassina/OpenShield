@@ -27,9 +27,9 @@ O painel web (React + Vite + Tailwind CSS) se comunica com um BFF local em Node.
   - **Pequeno Escritório**: Simulação de RBAC (`Administrador`, `Operador`, `Auditor` somente leitura) e suporte multi-site configurável.
 - **Postura de Segurança L0–L3 e Kill Switch**:
   - Padrão **L0 (Observar)**: apenas observação e simulação (*dry-run*).
-  - Níveis **L1/L2**: ações limitadas com **TTL** (expiração automática) e **rollback** verificável.
+  - Níveis **L1/L2**: ações limitadas com **TTL** (expiração automática) e **rollback** verificável. Veja [Remoção de bloqueios temporários](#remoção-de-bloqueios-temporários).
   - **L3**: exige aprovação humana explícita do perfil Administrador.
-  - **Parada de Emergência (Kill Switch)**: reverte imediatamente para `L0` e aborta contenções em andamento.
+  - **Parada de Emergência (Kill Switch)**: volta imediatamente para `L0`, cancela pedidos pendentes e inicia a remoção dos bloqueios ativos, sem esperar por gateways offline.
 - **Saúde da Rede**: Card na **Visão Geral** que calcula a latência média agregada (`ms`) dos endpoints de segurança conectados e exibe alerta visual automático caso **mais de um endpoint de segurança** (por exemplo, `Pi-hole + AdGuard`) fique offline ou degradado simultaneamente.
 
 ---
@@ -53,7 +53,7 @@ Você precisa apenas de **Docker** e **Docker Compose** instalados no host. Um �
 
    ```text
    Frontend (UI):         http://localhost:3000
-   Node FastAPI (Docs):   http://localhost:8000/docs
+   Node FastAPI (Docs):   http://localhost:8000/docs   (somente no próprio host)
    ```
 
 3. Comandos úteis de operação:
@@ -73,6 +73,19 @@ Você precisa apenas de **Docker** e **Docker Compose** instalados no host. Um �
 > - Na rede interna do Compose (`openshield-net`), o frontend/BFF já vem pré-apontado para `OPENSHIELD_NODE_URL=http://openshield-node:8000`. Ao cadastrar o serviço OpenWrt/Node na UI, você também pode apontar para `http://openshield-node:8000/api/v1` se quiser coletar diretamente do contêiner FastAPI.
 > - Para conectar o OpenShield a serviços rodando no **próprio host Linux** (ex.: Ollama na porta `11434`), utilize `http://host.docker.internal:11434` (já mapeado via `host-gateway` no `docker-compose.yml`).
 > - Para acessar equipamentos da sua rede física (ex.: `http://192.168.1.1/ubus`, Pi-hole, AdGuard), os IPs da LAN funcionam normalmente. Caso utilize descoberta mDNS (`.local`, como `homeassistant.local`), use `network_mode: host` conforme indicado nos comentários do `docker-compose.yml`.
+
+#### Acesso ao Node
+
+- O Node exige `OPENSHIELD_INGEST_TOKEN` em todas as rotas `/api/v1`, no cabeçalho `X-OpenShield-Ingest-Token` ou `Authorization: Bearer`. Sem token configurado, ele responde `503`. Com token ausente ou errado, `401`. As rotas de saúde continuam abertas.
+- O Compose passa o mesmo token aos dois serviços. O OpenShield o envia apenas ao endereço definido em `OPENSHIELD_NODE_URL`.
+- Por padrão, a porta `8000` só aceita conexões do próprio host. Para receber dados da LAN, defina o token e `OPENSHIELD_NODE_BIND` com o IP do host na LAN:
+
+  ```bash
+  OPENSHIELD_INGEST_TOKEN=<token longo e aleatório>
+  OPENSHIELD_NODE_BIND=192.168.1.10
+  ```
+
+  O tráfego do Node é HTTP, sem criptografia. Use apenas em uma LAN confiável.
 
 #### Alternativa com `docker build` / `docker run` avulso (somente Frontend/BFF)
 
@@ -133,6 +146,13 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 | --- | --- | --- |
 | `PORT` | Porta HTTP da UI e do BFF | `3000` |
 | `OPENSHIELD_DB_PATH` | Caminho do banco SQLite WAL | `.openshield-data/openshield.sqlite3` |
+| `OPENSHIELD_AUTH_REQUIRED` | Exige login mesmo antes de existir um administrador | `false` |
+| `OPENSHIELD_ADMIN_USERNAME` | Usuário do administrador definido no ambiente | `admin` |
+| `OPENSHIELD_ADMIN_PASSWORD` | Senha do administrador definido no ambiente | Opcional. Quando definida, o login é exigido e a configuração inicial pela UI é recusada |
+| `OPENSHIELD_SESSION_SECRET` | Segredo que assina as sessões (mínimo de 16 caracteres) | Gerado e salvo no SQLite quando vazio |
+| `OPENSHIELD_INGEST_TOKEN` | Token para envio de eventos e logs | Opcional. Veja [Acesso à ingestão](#acesso-à-ingestão) |
+| `OPENSHIELD_PROTECTED_IPS` | IPs que nunca podem ser bloqueados, separados por vírgula | Vazio. No Docker, inclua o IP do host na LAN. Uma entrada inválida impede a inicialização. Veja [Endereços protegidos](#endereços-protegidos) |
+| `APP_URL` | Endereço público do painel, por exemplo `https://openshield.exemplo` | Necessário apenas atrás de um proxy que altera o cabeçalho `Host` |
 | `OPENSHIELD_OPENWRT_URL` | Fallback de URL `/ubus` do OpenWrt | Opcional (configurável na UI) |
 | `OPENSHIELD_OPENWRT_USERNAME` | Fallback de usuário RPC OpenWrt | Opcional (`openshield` ou `root`) |
 | `OPENSHIELD_OPENWRT_PASSWORD` | Fallback de senha RPC OpenWrt | Opcional (cofre na UI tem prioridade) |
@@ -141,12 +161,27 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 | `OPENSHIELD_ADGUARD_URL` | Fallback de URL do AdGuard Home | Opcional |
 | `OPENSHIELD_ADGUARD_USERNAME` | Fallback de usuário AdGuard Home | Opcional |
 | `OPENSHIELD_ADGUARD_PASSWORD` | Fallback de senha AdGuard Home | Opcional |
+| `OPENSHIELD_OPNSENSE_URL` | URL do OPNsense que pode receber a chave abaixo | Opcional |
+| `OPENSHIELD_OPNSENSE_KEY`, `OPENSHIELD_OPNSENSE_SECRET` | Fallback de chave e segredo da API do OPNsense | Opcional |
+| `OPENSHIELD_CROWDSEC_URL` | URL do CrowdSec que pode receber a chave abaixo | Opcional |
+| `OPENSHIELD_CROWDSEC_API_KEY` | Fallback de chave do CrowdSec | Opcional |
+| `OPENSHIELD_NODE_URL` | Endereço do Node, único que recebe o token de ingestão | `http://openshield-node:8000` no Compose |
+| `OPENSHIELD_NODE_BIND` | Endereço do host que publica a porta do Node (somente Compose) | `127.0.0.1` |
 | `OPENSHIELD_OLLAMA_URL` | Endpoint do Ollama local | `http://127.0.0.1:11434` |
 | `OPENSHIELD_OLLAMA_MODEL` | Modelo padrão no Ollama | `llama3.1:8b` |
 | `GEMINI_API_KEY` | Chave para segunda opinião opcional em nuvem | Usada só com *opt-in* manual e payload sanitizado |
 
+> **Atualização no Docker**: versões anteriores do `docker-compose.yml` ignoravam as variáveis de login, sessão, ingestão e `APP_URL`. Se elas já estiverem no seu `.env`, passam a valer após a atualização, e o painel pode começar a exigir login.
+
+> **Notas da versão**: a aplicação, a expiração com o serviço fora do ar e a remoção de bloqueios foram verificadas com OpenWrt 25.12.6 em uma máquina virtual (com e sem persistência UCI) e com AdGuard Home v1.0.1 e Pi-hole FTL v6.9 em contêineres. No AdGuard Home, uma mudança levou até 2 segundos para valer nas respostas DNS. **Não foram verificados**: OPNsense real, roteadores físicos e o descarte de tráfego real pelas regras. Teste primeiro em um equipamento que não esteja em produção.
+
+> **Atualização das credenciais e do Node**:
+> - Uma credencial do `.env` só é enviada ao serviço com o mesmo protocolo, host e porta da `_URL` correspondente. Se você definia apenas a senha, defina também a `_URL`, ou salve a senha na UI.
+> - O Node recusa dados sem `OPENSHIELD_INGEST_TOKEN`, e sua porta deixa de ser acessível pela LAN. Quem envia logs da LAN precisa do token e de `OPENSHIELD_NODE_BIND`. Veja [Acesso ao Node](#acesso-ao-node).
+
 ### Segurança de Credenciais e Backup
 
+- Uma credencial salva pertence ao destino. Se o protocolo, o host ou a porta de um serviço ou webhook mudar, ou o servidor SMTP (host, porta ou modo de segurança), ela é **apagada**, a menos que uma nova senha venha na mesma alteração. Isso também vale ao restaurar um backup. Trocar o chat do Telegram mantém o token.
 - Senhas, API Keys e tokens gravados na UI ficam na tabela protegida do SQLite local (**cofre write-only**) e **nunca são devolvidos para o navegador** nem incluídos em exportações.
 - O recurso **Exportar Backup JSON** gera um arquivo **sanitizado** (estrutura de sites, dispositivos, integrações, políticas e URLs, **sem credenciais**). Ao restaurar um backup em outro host, basta re-inserir as senhas necessárias nos serviços.
 
@@ -200,7 +235,7 @@ Você pode usar um usuário administrativo já existente ou criar um usuário de
 2. Conceda permissão apenas para:
    - `ubus`: `system -> ["board"]`, `network.interface -> ["dump"]`, `luci-rpc -> ["getHostHints"]`.
 
-> **Alternativa sem expor `/ubus`**: se você já roda um **OpenShield Node (FastAPI)** na LAN, informe a URL base da API dele (ex.: `http://192.168.1.10:8000/api/v1`). O adaptador detecta `/api/v1` na URL e consome `/api/v1/events` e `/api/v1/devices` diretamente do Node.
+> **Alternativa sem expor `/ubus`**: se você já roda um **OpenShield Node (FastAPI)** na LAN, informe a URL base da API dele (ex.: `http://192.168.1.10:8000/api/v1`). O adaptador detecta `/api/v1` na URL e consome `/api/v1/events` e `/api/v1/devices` diretamente do Node. Defina `OPENSHIELD_NODE_URL` com esse endereço e o mesmo `OPENSHIELD_INGEST_TOKEN` nos dois lados.
 
 ---
 
@@ -263,6 +298,95 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
 
 ---
 
+## Endereços protegidos
+
+Um bloqueio de firewall real é recusado, sem contato com nenhum gateway, quando o alvo é:
+
+- um endereço local reservado, como `127.0.0.1`, ou um endereço da máquina do OpenShield;
+- o endereço de qualquer gateway configurado em API Real;
+- um endereço listado em `OPENSHIELD_PROTECTED_IPS`.
+
+O bloqueio também é recusado se o nome de um gateway que receberia a regra não puder ser resolvido.
+
+**No Docker**, o OpenShield não consegue descobrir o endereço que o roteador enxerga. Por isso, bloqueios reais de endereços **privados** são recusados até você definir `OPENSHIELD_PROTECTED_IPS` com o IP do host na LAN, por exemplo `OPENSHIELD_PROTECTED_IPS=192.168.1.10`. Inclua também o computador que você usa para administrar o roteador. Endereços públicos podem ser bloqueados sem essa configuração.
+
+Só pode existir um bloqueio real em andamento por endereço ou domínio. Recusas respondem `409` com o código `PROTECTED_ADDRESS` ou `BLOCK_OUTSTANDING`.
+
+---
+
+## Remoção de bloqueios temporários
+
+Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), ele só é encerrado depois que **todos** os gateways e servidores DNS registrados confirmam que a regra não existe mais. Até lá, o OpenShield tenta de novo a cada 30 segundos, inclusive após reiniciar.
+
+| Estado em **Políticas** | Significado |
+| --- | --- |
+| **Aplicando** | A regra está sendo enviada; o resultado ainda não é conhecido. |
+| **Verificado** | Pelo menos um serviço confirmou a regra. Falhas em outros serviços aparecem na lista. |
+| **Simulado** | Nenhuma regra real foi criada. O incidente não é marcado como contido. |
+| **Não confirmado** | Bloqueio criado por uma versão anterior, sem registro de onde foi aplicado. |
+| **Remoção pendente** | A regra ainda pode existir. A tela mostra cada serviço não confirmado e o último erro. |
+
+- **Tentar remover agora** repete a remoção imediatamente.
+- **Encerrar manualmente** (somente Administrador) serve para um serviço que não voltará. Remova a regra nele primeiro: o OpenShield deixa de tentar, e a auditoria registra quem confirmou a limpeza. Na API: `POST /api/v1/actions/<id>/close` com `{"confirmManualCleanup": true}`.
+- **DNS**: o OpenShield só apaga regras que ele mesmo criou. Em bloqueios DNS de versões anteriores não se sabe quem criou a regra, então ele apenas consulta o servidor. Apague a regra no servidor DNS, ou encerre o bloqueio manualmente se quiser mantê-la.
+- **Falha ao aplicar**: se nenhum serviço confirmar a regra, o bloqueio não é mostrado como verificado, e o OpenShield remove o que possa ter sido aplicado.
+- **OpenWrt**: o usuário RPC precisa de `file.exec` para `nft`. Com a persistência UCI ativa, também para `uci` e `/etc/init.d/firewall`. Sem essas permissões, novos bloqueios falham e a remoção fica pendente. Uma instalação padrão recusa esses comandos **até para o `root`**. Crie `/usr/share/rpcd/acl.d/openshield-fw.json` no roteador e execute `/etc/init.d/rpcd restart`:
+
+  ```json
+  {
+    "openshield-fw": {
+      "description": "OpenShield temporary firewall blocks",
+      "write": {
+        "ubus": { "file": ["exec"] },
+        "file": {
+          "/usr/sbin/nft": ["exec"],
+          "/sbin/uci": ["exec"],
+          "/etc/init.d/firewall": ["exec"]
+        }
+      }
+    }
+  }
+  ```
+
+  Um usuário dedicado também precisa de `list write 'openshield-fw'` em `/etc/config/rpcd`. Essa permissão deixa o usuário alterar todo o firewall e a configuração do roteador. Sem a persistência UCI, remova as linhas de `uci` e `firewall`.
+
+### Manutenção com bloqueios ativos
+
+Estas ações primeiro removem os bloqueios reais afetados. Se alguma remoção não for confirmada, a ação é recusada com `409` (`BLOCK_OUTSTANDING` e os `blockIds`), e nenhuma configuração é alterada:
+
+- limpar o inventário, carregar o cenário demo ou restaurar um backup (todos os bloqueios);
+- remover um gateway ou servidor DNS, mudá-lo para Mock, apagar sua credencial ou trocar protocolo, host ou porta da URL (apenas os bloqueios desse serviço).
+
+Um bloqueio que já foi removido não é recriado se a ação for recusada. Se o equipamento foi perdido, um administrador pode encerrar o bloqueio em **Execuções** após confirmar a limpeza manual. Novos bloqueios são recusados enquanto a manutenção espera as remoções.
+
+Mudanças manuais na lista DNS são recusadas para um domínio com bloqueio temporário em andamento. Com o Kill Switch ativo, não é possível bloquear novos domínios manualmente, mas é possível liberá-los.
+
+### Verificação com OpenWrt real
+
+Os testes de `npm test` usam gateways simulados. Para verificar os comandos `nft` e `uci` em um OpenWrt de verdade, sem usar o seu roteador:
+
+```bash
+npm run check:openwrt             # versão padrão do script
+npm run check:openwrt -- 24.10.4  # outra versão do OpenWrt
+```
+
+Requisitos: Linux, Node.js 22.18 ou mais recente, dependências instaladas e `qemu-system-x86_64`. Com acesso a `/dev/kvm`, leva cerca de 4 minutos. Sem KVM, funciona por emulação, mais devagar. A internet só é usada no primeiro uso de cada versão.
+
+O que o script `scripts/check-openwrt.ts` faz:
+
+1. Baixa a imagem oficial do OpenWrt, confere o SHA-256 e a guarda em `node_modules/.cache/openwrt`.
+2. Inicia uma máquina virtual descartável. Ela não acessa a rede, só a API dela é exposta em `127.0.0.1`, e nada é gravado na imagem.
+3. Pelo console do roteador, cria um usuário dedicado e instala as permissões `openshield-fw` **lidas deste README**.
+4. Inicia o OpenShield com um banco temporário e, sem e com persistência UCI:
+   - bloqueia um IP de teste, desconecta o roteador até o bloqueio expirar, reconecta e exige a remoção em até 60 segundos;
+   - cria outro bloqueio e o remove manualmente.
+5. Confere cada etapa no console do roteador, sem depender do OpenShield: tabela `openshield`, firewall em execução (`fw4`) e configuração UCI.
+6. Remove a máquina virtual e os dados temporários, mesmo em caso de falha ou `Ctrl+C`.
+
+O resultado é `PASSED` com código de saída `0`, ou `FAILED` com o motivo e código `1`. Execute antes de lançar mudanças em `server/adapters/firewallAdapter.ts` ou na aplicação e remoção de bloqueios. O script não verifica OPNsense, servidores DNS nem o descarte de tráfego real.
+
+---
+
 ## Endpoints de API, Ingestão LAN e Métricas
 
 - `GET /api/health` — status de saúde do BFF e encaminhamento do gateway.
@@ -271,4 +395,22 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
 - `POST /api/v1/integrations/sync-all` — sincroniza e mede latência de todos os adaptadores cadastrados.
 - `POST /api/v1/ingest/events` — endpoint de ingestão na LAN aceitando objeto único `openshield.event.v1` ou `{ "events": [...] }`. Exige que `sourceIntegrationId` esteja previamente cadastrado (verificação estrita de proveniência).
 - `GET /api/v1/workspace/backup` / `POST /api/v1/workspace/restore` — exportação/importação de backup JSON sanitizado.
+- `POST /api/v1/ingest/router-logs?sourceIntegrationId=<id>` — recebe logs do roteador em texto puro ou JSON.
 - `GET /metrics` — métricas no formato Prometheus (`openshield_http_requests_total`, `openshield_events_ingested_total`, `openshield_outbox_pending_total`, entre outras).
+
+### Acesso à ingestão
+
+| Login exigido | Token configurado | Quem pode enviar |
+| --- | --- | --- |
+| Não | Não | Qualquer dispositivo da LAN |
+| Não | Sim | Token válido, ou sessão de Operador/Administrador |
+| Sim | Não | Somente sessão de Operador/Administrador |
+| Sim | Sim | Token válido, ou sessão de Operador/Administrador |
+
+Envie o token em `X-OpenShield-Ingest-Token` ou em `Authorization: Bearer <token>`. Se o login for exigido, roteadores e scripts precisam do token.
+
+As respostas de ingestão contêm apenas o resultado do processamento. **Mudança incompatível**: o campo `state` foi removido. Para ler o workspace, use `GET /api/v1/state` com uma sessão.
+
+### Requisições de outros sites
+
+Requisições de alteração em `/api` são recusadas com `403` (`CROSS_ORIGIN`) quando o cabeçalho `Origin` não corresponde ao `Host` nem a `APP_URL`. Scripts que não enviam `Origin` continuam funcionando.

@@ -88,7 +88,7 @@ export function OverviewSecurityTimelineCard({
         return item.status === 'blocked' || item.status === 'verified';
       }
       if (filter === 'info') {
-        return item.status === 'info';
+        return item.status === 'info' || item.status === 'simulated';
       }
       return true;
     });

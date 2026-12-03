@@ -76,7 +76,7 @@ describe('OpenShieldStore, Correlator & AuthService', () => {
     const { store } = createIsolatedStore();
 
     // Load demo scenario to have an open incident and policy available
-    store.loadDemoScenario();
+    await store.loadDemoScenario();
     store.updateContext({ profile: 'residential', globalAutonomy: 'L2' });
     const current = store.getState();
     const incident = current.incidents[0];
