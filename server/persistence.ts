@@ -287,6 +287,18 @@ export class SqlitePersistence {
     }));
   }
 
+  /** The newest DNS label that a person chose for each domain. */
+  loadChosenDnsLabels(): Map<string, string> {
+    // SQLite takes `detail` from the row with the highest `seq`.
+    const rows = this.db
+      .prepare(
+        `SELECT lower(trim(target_id)) AS domain, detail, MAX(seq) FROM audit_trail
+         WHERE event_type IN ('dns.added', 'dns.list_updated') GROUP BY lower(trim(target_id))`,
+      )
+      .all() as Array<{ domain: string; detail: string }>;
+    return new Map(rows.map((row) => [row.domain, /status "(\w+)"/.exec(row.detail)?.[1] ?? '']));
+  }
+
   queryAudit(filters: {
     eventType?: string;
     category?: string;

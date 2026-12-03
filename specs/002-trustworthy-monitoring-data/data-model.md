@@ -66,6 +66,7 @@ simulated service ──> connected, shown with its simulated label
 | `dataSource` | New, optional: `live` or `mock`. Missing means `live` |
 | `readings` | New, optional. Same content as `Device.dnsReadings`, for this domain and client |
 | `manualStatus` | New, optional: `blocked` or `allowed`. Set when a person chooses that label, and cleared when they choose `monitored` |
+| `manualClassification` | New, optional. True when a person chose the classification and category |
 | `queriesCount`, `blockedCount` | Sum of the readings updated in the last 24 hours. An entry without `readings` keeps its values |
 | `listStatus` | The first that applies: `manualStatus`; `blocked` while a temporary block of the domain is unfinished; `blocked` if a current reading has blocked queries; otherwise `monitored` |
 | `classification`, `category` | Follow the readings: tracker if blocked, otherwise benign. `suspicious`, and values that a person chose, stay |

@@ -123,6 +123,8 @@ export interface DnsInsight {
   readings?: Record<string, DnsReading>;
   /** Label chosen by a person. A sync does not change it. */
   manualStatus?: 'blocked' | 'allowed';
+  /** A person chose the classification and category. A sync does not change them. */
+  manualClassification?: boolean;
 }
 
 export interface IncidentTimelineStep {

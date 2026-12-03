@@ -7,6 +7,7 @@ import type {
   AuditEntry,
   AutonomyLevel,
   DnsInsight,
+  DnsReading,
   EnvSecretStatus,
   EventSeverity,
   GatewayEnforcementDetail,
@@ -103,6 +104,8 @@ export interface EventResult {
 }
 
 const REMOVAL_RETRY_MS = 30_000;
+const DNS_READING_MS = 24 * 3_600_000;
+const MAX_DNS_ENTRIES = 250;
 
 type Actor = { actor: string; role: string };
 const TIMER_ACTOR: Actor = { actor: 'openshield-policy-timer', role: 'system' };
@@ -122,6 +125,38 @@ const isFirewallBlock = (exec: ActionExecution) =>
 /** A DNS rule that OpenShield did not create is not removed. */
 const needsRemoval = (result: GatewayEnforcementDetail) =>
   result.status !== 'rolled_back' && result.ruleCreated !== false;
+
+/** Adds up the readings of the last 24 hours, and deletes older ones. */
+function sumReadings(readings: Record<string, DnsReading>): { queries: number; blocked: number } {
+  const sum = { queries: 0, blocked: 0 };
+  for (const [serviceId, reading] of Object.entries(readings)) {
+    if (Date.now() - Date.parse(reading.updatedAt) > DNS_READING_MS) {
+      delete readings[serviceId];
+      continue;
+    }
+    sum.queries += reading.queries;
+    sum.blocked += reading.blocked;
+  }
+  return sum;
+}
+
+function addToReading(
+  readings: Record<string, DnsReading>,
+  serviceId: string,
+  added: { queries: number; blocked: number },
+): void {
+  const now = new Date().toISOString();
+  const last = readings[serviceId];
+  const current = last && Date.now() - Date.parse(last.since) <= DNS_READING_MS ? last : undefined;
+  readings[serviceId] = {
+    queries: (current?.queries ?? 0) + added.queries,
+    blocked: (current?.blocked ?? 0) + added.blocked,
+    since: current?.since ?? now,
+    updatedAt: now,
+  };
+}
+
+const manualStatusOf = (status: DnsInsight['listStatus']) => (status === 'monitored' ? undefined : status);
 
 function minutesAgoIso(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
@@ -177,6 +212,7 @@ export class OpenShieldStore {
         interrupted.forEach((e) => this.beginRemoval(e, 'apply_failed', TIMER_ACTOR));
         this.persistence.saveSnapshot(this.state);
       }
+      if (this.cleanOldDnsEntries()) this.persistence.saveSnapshot(this.state);
     } else {
       this.state = this.createInitialState();
       for (const ev of this.state.events) {
@@ -187,6 +223,34 @@ export class OpenShieldStore {
       }
       this.persistence.saveSnapshot(this.state);
     }
+  }
+
+  /**
+   * Earlier versions stored wrong automatic labels, and simulated entries for real devices.
+   * Keeps what a person chose. The next sync creates the other entries again.
+   */
+  private cleanOldDnsEntries(): boolean {
+    const old = this.state.dnsInsights.filter((entry) => !entry.readings && !entry.manualStatus);
+    const chosen = old.some((entry) => entry.listStatus === 'blocked')
+      ? this.persistence.loadChosenDnsLabels()
+      : new Map<string, string>();
+    for (const entry of old) {
+      if (entry.listStatus === 'allowed') entry.manualStatus = 'allowed';
+      else if (entry.listStatus === 'blocked' && chosen.get(entry.domain.trim().toLowerCase()) === 'blocked') {
+        entry.manualStatus = 'blocked';
+      }
+      if (!/^dns-(live|ev|mock)-/.test(entry.id)) entry.manualClassification = true;
+    }
+    const before = this.state.dnsInsights.length;
+    this.state.dnsInsights = this.state.dnsInsights.filter(
+      (entry) =>
+        (!entry.id.startsWith('dns-mock-') || entry.dataSource === 'mock') &&
+        (!entry.id.startsWith('dns-live-') ||
+          entry.readings ||
+          entry.manualStatus ||
+          this.listOutstandingBlocks({ domain: entry.domain }).length > 0),
+    );
+    return old.length > 0 || this.state.dnsInsights.length < before;
   }
 
   private recordAggregatedLatencySample(nowIso = new Date().toISOString()): void {
@@ -274,6 +338,7 @@ export class OpenShieldStore {
     try {
       result = this.persistence.transaction(() => {
         const out = work();
+        this.limitDnsEntries();
         this.persistence.saveSnapshot(this.state);
         return out;
       });
@@ -760,6 +825,7 @@ export class OpenShieldStore {
     if (reason !== 'expired') exec.expiresAt = null;
 
     if (wasApplied && reason !== 'apply_failed') this.releaseBlockedItems(exec, reason);
+    this.refreshMonitoring(this.state.incidents.find((i) => i.id === exec.incidentId)?.deviceId);
 
     const cause = {
       expired: `TTL de ${exec.ttlSeconds}s expirado`,
@@ -799,7 +865,8 @@ export class OpenShieldStore {
       const domain = exec.targetDomain.trim().toLowerCase();
       const ownerBlocks = exec.gatewayResults?.some((r) => r.status === 'applied' && r.ruleCreated === false);
       for (const insight of this.state.dnsInsights) {
-        if (!ownerBlocks && insight.listStatus === 'blocked' && insight.domain.trim().toLowerCase() === domain) {
+        if (ownerBlocks || insight.manualStatus || insight.listStatus !== 'blocked') continue;
+        if (insight.domain.trim().toLowerCase() === domain) {
           insight.listStatus = 'monitored';
         }
       }
@@ -957,11 +1024,14 @@ export class OpenShieldStore {
       );
     }
 
-    if (incident) incident.status = 'contained';
+    if (incident) {
+      incident.status = 'contained';
+      this.refreshMonitoring(incident.deviceId);
+    }
     if (dns) {
       const domain = exec.targetDomain?.trim().toLowerCase();
       for (const insight of this.state.dnsInsights) {
-        if (insight.domain.trim().toLowerCase() === domain) insight.listStatus = 'blocked';
+        if (insight.domain.trim().toLowerCase() === domain && !insight.manualStatus) insight.listStatus = 'blocked';
       }
     } else {
       const ip = canonicalIp(exec.targetIp ?? '');
@@ -1359,6 +1429,9 @@ export class OpenShieldStore {
     const { id } = removed;
     this.state.integrations = this.state.integrations.filter((i) => i !== removed);
     this.persistence.deleteServiceCredential(id);
+    for (const device of this.state.devices) delete device.dnsReadings?.[id];
+    for (const entry of this.state.dnsInsights) delete entry.readings?.[id];
+    this.refreshMonitoring();
     this.addAudit({
       eventType: 'integration.removed',
       actor: this.currentActor().actor,
@@ -1581,122 +1654,128 @@ export class OpenShieldStore {
     return undefined;
   }
 
-  private refreshDeviceFlowCounters(
-    matchedIds: Set<string>,
-    clientStats?: ClientQueryStats[],
-  ): void {
-    const statsByDeviceId = new Map<string, { queries: number; blocked: number }>();
-    if (clientStats) {
-      for (const stat of clientStats) {
-        const dev = this.findDeviceForTelemetry({ ip: stat.ip, hostname: stat.hostname });
-        if (!dev) continue;
-        const prev = statsByDeviceId.get(dev.id) ?? { queries: 0, blocked: 0 };
-        prev.queries += stat.queries;
-        prev.blocked += stat.blocked;
-        statsByDeviceId.set(dev.id, prev);
-        matchedIds.add(dev.id);
-      }
+  /** Calculates the counters, risk and status of a device from its current readings and open incidents. */
+  private refreshDevice(device: NetworkDevice): void {
+    if (device.dnsReadings) {
+      const { queries, blocked } = sumReadings(device.dnsReadings);
+      device.dnsQueries24h = queries;
+      device.blockedQueries24h = blocked;
     }
+    const suspicious = this.state.dnsInsights.filter(
+      (entry) =>
+        entry.classification === 'suspicious' &&
+        (entry.deviceId === device.id || (device.ip && entry.deviceIp === device.ip)),
+    ).length;
+    const dnsRisk =
+      device.blockedQueries24h > 0 || suspicious > 0
+        ? Math.min(92, 12 + Math.min(35, device.blockedQueries24h * 2) + suspicious * 15)
+        : 0;
+    const incidentRisks = this.state.incidents
+      .filter((i) => i.deviceId === device.id && (i.status === 'open' || i.status === 'investigating'))
+      .map((i) => i.riskScore);
+    const risk = Math.max(10, dnsRisk, ...incidentRisks);
 
-    for (const devId of matchedIds) {
-      const dev = this.state.devices.find((d) => d.id === devId);
-      if (!dev) continue;
+    if (device.status === 'nominal' && risk >= 50) device.status = 'attention';
+    // A person may have chosen this status at low risk, so only a fall in risk ends it.
+    else if (device.status === 'attention' && device.riskScore >= 50 && risk < 50) device.status = 'nominal';
+    device.riskScore = risk;
+  }
 
-      let sumQueries = 0;
-      let sumBlocked = 0;
-      let suspiciousHits = 0;
-      for (const ins of this.state.dnsInsights) {
-        if (ins.deviceId === dev.id || (dev.ip && ins.deviceIp === dev.ip)) {
-          sumQueries += ins.queriesCount;
-          sumBlocked += ins.blockedCount;
-          if (ins.classification === 'suspicious') suspiciousHits += 1;
-        }
-      }
+  /** Calculates the counts and labels of a DNS entry. Without readings, it keeps its values. */
+  private refreshDnsEntry(entry: DnsInsight): void {
+    if (!entry.readings) return;
+    const { queries, blocked } = sumReadings(entry.readings);
+    entry.queriesCount = queries;
+    entry.blockedCount = blocked;
+    entry.listStatus =
+      entry.manualStatus ??
+      (blocked > 0 || this.listOutstandingBlocks({ domain: entry.domain }).length > 0 ? 'blocked' : 'monitored');
 
-      const statTotals = statsByDeviceId.get(dev.id);
-      dev.dnsQueries24h = Math.max(
-        dev.dnsQueries24h,
-        sumQueries,
-        statTotals?.queries ?? 0,
-      );
-      dev.blockedQueries24h = Math.max(
-        dev.blockedQueries24h,
-        sumBlocked,
-        statTotals?.blocked ?? 0,
-      );
+    const classification = blocked > 0 ? 'tracker' : 'benign';
+    if (entry.manualClassification || entry.classification === 'suspicious' || entry.classification === classification) return;
+    entry.classification = classification;
+    entry.category = blocked > 0 ? 'Telemetria & Rastreador' : 'Serviço Local';
+  }
 
-      if (dev.blockedQueries24h > 0 || suspiciousHits > 0) {
-        const computedRisk = Math.min(
-          92,
-          12 + Math.min(35, dev.blockedQueries24h * 2) + suspiciousHits * 15,
-        );
-        if (computedRisk > dev.riskScore) {
-          dev.riskScore = computedRisk;
-        }
-        if (dev.status === 'nominal' && dev.riskScore >= 50) {
-          dev.status = 'attention';
-        }
-      }
+  /**
+   * Calculates everything that depends on DNS readings. A device without readings keeps its values,
+   * unless its ID is given because one of its incidents changed.
+   */
+  private refreshMonitoring(deviceId?: string): void {
+    for (const entry of this.state.dnsInsights) this.refreshDnsEntry(entry);
+    for (const device of this.state.devices) {
+      if (device.dnsReadings || device.id === deviceId) this.refreshDevice(device);
     }
   }
 
-  private upsertDnsInsights(insights: DnsInsight[], clientStats?: ClientQueryStats[]): void {
-    const matchedDeviceIds = new Set<string>();
-
-    for (const rawInsight of insights) {
-      const matched = this.findDeviceForTelemetry({
-        deviceId: rawInsight.deviceId,
-        ip: rawInsight.deviceIp,
-        hostname: rawInsight.deviceHostname,
-      });
-
-      const insight: DnsInsight = matched
-        ? {
-            ...rawInsight,
-            deviceId: matched.id,
-            deviceHostname: matched.hostname,
-            deviceIp: matched.ip,
-          }
-        : rawInsight;
-
-      if (matched) {
-        matchedDeviceIds.add(matched.id);
-      }
-
-      const deviceKey =
-        insight.deviceId && insight.deviceId !== 'lan-client'
-          ? insight.deviceId
-          : insight.deviceIp || insight.deviceHostname.toLowerCase();
-
-      const existingIdx = this.state.dnsInsights.findIndex((d) => {
-        if (d.domain !== insight.domain) return false;
-        const existingKey =
-          d.deviceId && d.deviceId !== 'lan-client'
-            ? d.deviceId
-            : d.deviceIp || d.deviceHostname.toLowerCase();
-        return existingKey === deviceKey;
-      });
-
-      if (existingIdx >= 0) {
-        const cur = this.state.dnsInsights[existingIdx];
-        cur.queriesCount = Math.max(cur.queriesCount, insight.queriesCount || 1);
-        cur.blockedCount = Math.max(cur.blockedCount, insight.blockedCount || 0);
-        cur.lastQueriedAt = insight.lastQueriedAt;
-        if (matched) {
-          cur.deviceId = matched.id;
-          cur.deviceHostname = matched.hostname;
-          cur.deviceIp = matched.ip;
-        }
-      } else {
-        this.state.dnsInsights.unshift(insight);
+  /** Replaces the readings of a DNS service with the result of a sync. */
+  private replaceDnsReadings(serviceId: string, insights: DnsInsight[], clientStats?: ClientQueryStats[]): void {
+    // Missing when the query list could not be read. The last readings then stay.
+    if (clientStats) {
+      for (const device of this.state.devices) delete device.dnsReadings?.[serviceId];
+      for (const stat of clientStats) {
+        const device = this.findDeviceForTelemetry({ ip: stat.ip, hostname: stat.hostname });
+        if (device) addToReading((device.dnsReadings ??= {}), serviceId, stat);
       }
     }
-
-    if (this.state.dnsInsights.length > 250) {
-      this.state.dnsInsights.length = 250;
+    const replaced = new Set<DnsInsight>();
+    for (const insight of insights) {
+      const entry = this.findOrAddDnsEntry(insight);
+      // Two clients of the result can be the same device.
+      if (!replaced.has(entry)) delete entry.readings?.[serviceId];
+      replaced.add(entry);
+      addToReading((entry.readings ??= {}), serviceId, { queries: insight.queriesCount, blocked: insight.blockedCount });
     }
+    this.limitDnsEntries();
+  }
 
-    this.refreshDeviceFlowCounters(matchedDeviceIds, clientStats);
+  /** The entry for the domain and client of `insight`. A new one has no readings yet. */
+  private findOrAddDnsEntry(insight: DnsInsight): DnsInsight {
+    const simulated = insight.dataSource === 'mock';
+    const device = simulated
+      ? undefined
+      : this.findDeviceForTelemetry({
+          deviceId: insight.deviceId,
+          ip: insight.deviceIp,
+          hostname: insight.deviceHostname,
+        });
+    const client = device
+      ? { deviceId: device.id, deviceHostname: device.hostname, deviceIp: device.ip }
+      : { deviceId: insight.deviceId, deviceHostname: insight.deviceHostname, deviceIp: insight.deviceIp };
+    const keyOf = (item: Pick<DnsInsight, 'deviceId' | 'deviceHostname' | 'deviceIp'>) =>
+      item.deviceId && item.deviceId !== 'lan-client' ? item.deviceId : item.deviceIp || item.deviceHostname.toLowerCase();
+
+    const sameDomain = this.state.dnsInsights.filter(
+      (entry) => entry.domain === insight.domain && (entry.dataSource === 'mock') === simulated,
+    );
+    const existing = sameDomain.find((entry) => keyOf(entry) === keyOf(client));
+    if (existing) {
+      existing.lastQueriedAt = insight.lastQueriedAt;
+      if (device) Object.assign(existing, client);
+      return existing;
+    }
+    // A person chooses a label for the domain, not for one device.
+    const entry: DnsInsight = {
+      ...insight,
+      ...client,
+      manualStatus: sameDomain.find((item) => item.manualStatus)?.manualStatus,
+      readings: {},
+    };
+    this.state.dnsInsights.unshift(entry);
+    return entry;
+  }
+
+  /** Removes the entries with the oldest queries first, and those labelled by a person last. */
+  private limitDnsEntries(): void {
+    const excess = this.state.dnsInsights.length - MAX_DNS_ENTRIES;
+    if (excess <= 0) return;
+    const chosen = (entry: DnsInsight) => Number(Boolean(entry.manualStatus || entry.manualClassification));
+    const removed = new Set(
+      [...this.state.dnsInsights]
+        .sort((a, b) => chosen(a) - chosen(b) || Date.parse(a.lastQueriedAt) - Date.parse(b.lastQueriedAt))
+        .slice(0, excess),
+    );
+    this.state.dnsInsights = this.state.dnsInsights.filter((entry) => !removed.has(entry));
   }
 
   private upsertRouterAccessEntries(
@@ -1811,13 +1890,12 @@ export class OpenShieldStore {
                 ? 'threat.ioc'
                 : 'ids.alert',
         severity: adapter.domain === 'ids' ? 'medium' : 'info',
-        deviceId: this.state.devices[0]?.id,
         dataSource: 'mock',
         summary: `Ciclo de sincronização simulado para ${adapter.name} concluído.`,
         payload: { syncKind: 'mock', capabilities: adapter.capabilities },
       };
 
-      if (adapter.domain === 'dns' && this.state.devices.length > 0) {
+      if (adapter.domain === 'dns') {
         const mockCatalog: Array<{
           domain: string;
           category: DnsInsight['category'];
@@ -1860,28 +1938,23 @@ export class OpenShieldStore {
           },
         ];
 
-        const targets = this.state.devices.slice(0, 6);
-        const simInsights: DnsInsight[] = [];
-        targets.forEach((dev, idx) => {
-          const itemA = mockCatalog[idx % mockCatalog.length];
-          const itemB = mockCatalog[(idx + 1) % mockCatalog.length];
-          for (const item of [itemA, itemB]) {
-            simInsights.push({
-              id: `dns-mock-${dev.id}-${item.domain.replace(/[^a-z0-9]/g, '').slice(0, 12)}`,
-              domain: item.domain,
-              category: item.category,
-              classification: item.classification,
-              deviceId: dev.id,
-              deviceHostname: dev.hostname,
-              deviceIp: dev.ip,
-              queriesCount: item.queries,
-              blockedCount: item.blocked,
-              listStatus: item.listStatus,
-              lastQueriedAt: nowIso,
-            });
-          }
-        });
-        this.upsertDnsInsights(simInsights);
+        this.replaceDnsReadings(
+          adapter.id,
+          mockCatalog.map((item) => ({
+            id: `dns-mock-${item.domain}`,
+            domain: item.domain,
+            category: item.category,
+            classification: item.classification,
+            deviceId: 'simulated-client',
+            deviceHostname: 'cliente-simulado',
+            queriesCount: item.queries,
+            blockedCount: item.blocked,
+            listStatus: item.listStatus,
+            lastQueriedAt: nowIso,
+            dataSource: 'mock',
+          })),
+        );
+        this.refreshMonitoring();
       }
 
       this.storeServiceEvents([simEvent]);
@@ -2019,7 +2092,7 @@ export class OpenShieldStore {
         secret: cred?.secret,
       });
       ingested = this.storeServiceEvents(pihole.events);
-      this.upsertDnsInsights(pihole.insights, pihole.clientStats);
+      this.replaceDnsReadings(adapter.id, pihole.insights, pihole.clientStats);
       message = pihole.summaryNote;
     } else if (adapter.kind === 'adguard-home') {
       const adguard = await syncAdguardLive(adapter.liveEndpointUrl, adapter.id, {
@@ -2027,14 +2100,14 @@ export class OpenShieldStore {
         secret: cred?.secret,
       });
       ingested = this.storeServiceEvents(adguard.events);
-      this.upsertDnsInsights(adguard.insights, adguard.clientStats);
+      this.replaceDnsReadings(adapter.id, adguard.insights, adguard.clientStats);
       message = adguard.summaryNote;
     } else if (adapter.kind === 'technitium-dns') {
       const tech = await syncTechnitiumLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
         secret: cred?.secret,
       });
       ingested = this.storeServiceEvents(tech.events);
-      this.upsertDnsInsights(tech.insights, tech.clientStats);
+      this.replaceDnsReadings(adapter.id, tech.insights, tech.clientStats);
       message = tech.summaryNote;
     } else if (adapter.kind === 'crowdsec-lapi') {
       const cs = await syncCrowdSecLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
@@ -2119,6 +2192,7 @@ export class OpenShieldStore {
       message = summaryText;
     }
 
+    this.refreshMonitoring();
     adapter.status = 'connected';
     adapter.lastSyncedAt = nowIso;
     adapter.lastHeartbeatAt = nowIso;
@@ -2707,47 +2781,39 @@ export class OpenShieldStore {
       const isBlocked = String(event.payload?.action ?? '').toLowerCase() === 'blocked';
 
       if (event.eventType === 'dns.query' || (domainStr && domainStr.includes('.'))) {
-        matchedDevice.dnsQueries24h += count;
-        if (isBlocked) {
-          matchedDevice.blockedQueries24h += count;
-        }
+        const added = { queries: count, blocked: isBlocked ? count : 0 };
+        addToReading((matchedDevice.dnsReadings ??= {}), source.id, added);
         if (domainStr && domainStr.includes('.')) {
-          this.upsertDnsInsights([
-            {
-              id: `dns-ev-${matchedDevice.id}-${crypto.createHash('sha1').update(domainStr).digest('hex').slice(0, 6)}`,
-              domain: domainStr,
-              category: isBlocked
-                ? 'Telemetria & Rastreador'
-                : event.severity === 'high' || event.severity === 'critical'
-                  ? 'Suspeito / DGA'
-                  : 'Nuvem Corporativa',
-              classification:
-                event.severity === 'high' || event.severity === 'critical'
-                  ? 'suspicious'
-                  : isBlocked
-                    ? 'tracker'
-                    : 'benign',
-              deviceId: matchedDevice.id,
-              deviceHostname: matchedDevice.hostname,
-              deviceIp: matchedDevice.ip,
-              queriesCount: count,
-              blockedCount: isBlocked ? count : 0,
-              listStatus: isBlocked ? 'blocked' : 'monitored',
-              lastQueriedAt: event.occurredAt,
-            },
-          ]);
+          const entry = this.findOrAddDnsEntry({
+            id: `dns-ev-${matchedDevice.id}-${crypto.createHash('sha1').update(domainStr).digest('hex').slice(0, 6)}`,
+            domain: domainStr,
+            category: isBlocked
+              ? 'Telemetria & Rastreador'
+              : event.severity === 'high' || event.severity === 'critical'
+                ? 'Suspeito / DGA'
+                : 'Nuvem Corporativa',
+            classification:
+              event.severity === 'high' || event.severity === 'critical'
+                ? 'suspicious'
+                : isBlocked
+                  ? 'tracker'
+                  : 'benign',
+            deviceId: matchedDevice.id,
+            deviceHostname: matchedDevice.hostname,
+            deviceIp: matchedDevice.ip,
+            queriesCount: count,
+            blockedCount: isBlocked ? count : 0,
+            listStatus: isBlocked ? 'blocked' : 'monitored',
+            lastQueriedAt: event.occurredAt,
+          });
+          addToReading((entry.readings ??= {}), source.id, added);
+          this.refreshDnsEntry(entry);
         }
       }
-
-      if (correlation.updatedIncident) {
-        matchedDevice.riskScore = Math.max(
-          matchedDevice.riskScore,
-          correlation.updatedIncident.riskScore,
-        );
-        if (matchedDevice.status === 'nominal' && matchedDevice.riskScore >= 50) {
-          matchedDevice.status = 'attention';
-        }
-      }
+    }
+    for (const id of new Set([matchedDevice?.id, correlation.updatedIncident?.deviceId])) {
+      const device = this.state.devices.find((d) => d.id === id);
+      if (device) this.refreshDevice(device);
     }
 
     this.addAudit({
@@ -3092,6 +3158,8 @@ export class OpenShieldStore {
         entry.category = category;
         entry.classification = classification;
         entry.listStatus = listStatus;
+        entry.manualStatus = manualStatusOf(listStatus);
+        entry.manualClassification = true;
         entry.lastQueriedAt = new Date().toISOString();
       }
       matchingEntries[0].deviceHostname = hostname;
@@ -3106,6 +3174,8 @@ export class OpenShieldStore {
         queriesCount: 1,
         blockedCount: listStatus === 'blocked' ? 1 : 0,
         listStatus,
+        manualStatus: manualStatusOf(listStatus),
+        manualClassification: true,
         lastQueriedAt: new Date().toISOString(),
       });
     }
@@ -3157,6 +3227,7 @@ export class OpenShieldStore {
     for (const d of this.state.dnsInsights) {
       if (d.domain.trim().toLowerCase() === domLow) {
         d.listStatus = listStatus;
+        d.manualStatus = manualStatusOf(listStatus);
       }
     }
     this.addAudit({
@@ -3368,6 +3439,7 @@ export class OpenShieldStore {
       throw new Error('Incidente não encontrado.');
     }
     incident.status = status;
+    this.refreshMonitoring(incident.deviceId);
     this.addAudit({
       eventType: 'context.updated',
       actor: this.currentActor().actor,

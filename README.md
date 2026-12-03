@@ -179,6 +179,8 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 > - Uma credencial do `.env` só é enviada ao serviço com o mesmo protocolo, host e porta da `_URL` correspondente. Se você definia apenas a senha, defina também a `_URL`, ou salve a senha na UI.
 > - O Node recusa dados sem `OPENSHIELD_INGEST_TOKEN`, e sua porta deixa de ser acessível pela LAN. Quem envia logs da LAN precisa do token e de `OPENSHIELD_NODE_BIND`. Veja [Acesso ao Node](#acesso-ao-node).
 
+> **Atualização dos dados de DNS**: versões anteriores guardavam rótulos errados e contagens que nunca diminuíam. Na primeira inicialização, o OpenShield remove os domínios que ele mesmo adicionou à página **Privacidade DNS**. Os que você bloqueou ou permitiu e os que têm um bloqueio temporário em andamento ficam. Nenhuma regra do servidor DNS é alterada. Sincronize os serviços DNS para preencher a lista de novo.
+
 ### Segurança de Credenciais e Backup
 
 - Uma credencial salva pertence ao destino. Se o protocolo, o host ou a porta de um serviço ou webhook mudar, ou o servidor SMTP (host, porta ou modo de segurança), ela é **apagada**, a menos que uma nova senha venha na mesma alteração. Isso também vale ao restaurar um backup. Trocar o chat do Telegram mantém o token.
@@ -250,6 +252,8 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
 | **Pi-hole DNS** (`pihole-v6`) | `/api/auth`, `/api/stats/summary`, `/api/queries`, `/api/domains/{deny\|allow}/exact` | Requer **Pi-hole v6** (API REST nativa). Gere uma **App Password / Token** em *Settings → API* e cole no campo de credencial. O OpenShield encerra a sessão após cada uso, para não ocupar as 16 sessões que o Pi-hole permite por padrão. Você pode cadastrar vários Pi-holes (ex.: primário + secundário) e as regras DNS serão aplicadas em todos os ativos. |
 | **AdGuard Home** (`adguard-home`) | `/control/status`, `/control/querylog`, `/control/filtering/status`, `/control/filtering/set_rules` | Nenhuma instalação extra. Informe URL (ex.: `http://192.168.1.13:3000`), usuário e senha admin do AdGuard Home. |
 | **Technitium DNS** (`technitium-dns`) | `/api/dashboard/stats/get`, `/api/blocked/add`, `/api/allowed/add`, `/api/blocked/delete` | Nenhuma instalação extra. Gere um **API Token** no painel do Technitium (porta padrão `5380`). |
+
+As consultas recentes de cada dispositivo são a soma da última leitura de cada servidor DNS. Elas não são um total de 24 horas, porque cada sincronização lê só as consultas mais recentes. Uma leitura com mais de 24 horas deixa de contar. O risco do dispositivo usa essas leituras e os incidentes abertos ou em investigação, e diminui com eles. Um serviço DNS simulado mostra um cliente inventado, marcado como **Simulado**, e não altera dispositivos reais.
 
 ### Rede, Firewall, VPN e Proxy
 

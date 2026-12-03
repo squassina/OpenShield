@@ -17,6 +17,7 @@ export interface ClientQueryStats {
 export interface DnsSyncResult {
   events: OpenShieldEventV1[];
   insights: DnsInsight[];
+  /** Missing when the query list could not be read. */
   clientStats?: ClientQueryStats[];
   summaryNote: string;
 }
@@ -165,7 +166,7 @@ async function readPiholeQueries(
   const blocked = Number(queriesObj.blocked ?? queriesObj.ads_blocked_today ?? 0);
 
   let insights: DnsInsight[] = [];
-  let clientStats = new Map<string, ClientQueryStats>();
+  let clientStats: Map<string, ClientQueryStats> | undefined;
   try {
     const qRes = await boundedFetchJson<{
       queries?: Array<{
@@ -214,7 +215,7 @@ async function readPiholeQueries(
   return {
     events: [event],
     insights,
-    clientStats: [...clientStats.values()],
+    clientStats: clientStats && [...clientStats.values()],
     summaryNote: `${adapterName} sincronizado (${total} consultas / ${blocked} bloqueadas).`,
   };
 }
@@ -287,7 +288,7 @@ export async function syncAdguardLive(
   return {
     events: [event],
     insights,
-    clientStats: [...clientStats.values()],
+    clientStats: qlogRes.ok ? [...clientStats.values()] : undefined,
     summaryNote: `AdGuard Home sincronizado (${entries.length} consultas recentes).`,
   };
 }
@@ -434,7 +435,7 @@ export async function syncTechnitiumLive(
   return {
     events: [event],
     insights,
-    clientStats: [...clientStats.values()],
+    clientStats: clientStats.size > 0 ? [...clientStats.values()] : undefined,
     summaryNote: `${adapterName} sincronizado (${total} consultas / ${blocked} bloqueadas).`,
   };
 }
