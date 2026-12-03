@@ -90,6 +90,7 @@ node-fastapi/
 tests/
 ├── helpers/testServer.ts          # NEW: starts a server process
 ├── helpers/fakeGateways.ts        # NEW: fake gateways and DNS servers
+├── fakeGateways.test.ts           # NEW: fakes match the real adapters
 ├── dnsSafety.test.ts              # NEW: AdGuard reads and temporary DNS rules
 ├── httpSecurity.test.ts           # NEW: real server process, temporary database
 ├── containmentSafety.test.ts      # NEW: lifecycle, lockout, maintenance

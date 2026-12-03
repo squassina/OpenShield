@@ -23,7 +23,7 @@ description: "Task list for security and containment safety hardening"
 **Purpose**: Prepare test helpers
 
 - [X] T001 [P] Create `tests/helpers/testServer.ts` to start `node server.ts` with a clean environment, temporary database and unused port, wait for `/api/health`, and stop it after each suite
-- [ ] T002 [P] Create `tests/helpers/fakeGateways.ts` with stubbed `fetch` behaviour for OpenWrt, OPNsense, Pi-hole, AdGuard Home and Technitium: online, offline, timeout after apply, missing table, and rule listing. It must never contact a real network
+- [X] T002 [P] Create `tests/helpers/fakeGateways.ts` with stubbed `fetch` behaviour for OpenWrt, OPNsense, Pi-hole, AdGuard Home and Technitium: online, offline, timeout after apply, missing table, and rule listing. It must never contact a real network
 
 ---
 
@@ -36,8 +36,8 @@ description: "Task list for security and containment safety hardening"
 - [ ] T003 Extend types in `src/types/openshield.ts` according to `data-model.md` for `ActionExecution.status`, `ActionExecution.removalReason`, `ActionExecution.removalAttempts`, `ActionExecution.nextRemovalAt`, `ActionExecution.manuallyClosedBy`, `GatewayEnforcementDetail.status` and `GatewayEnforcementDetail.ruleCreated`
 - [ ] T004 Add an `OpenShieldError` class with `code`, HTTP status and optional `blockIds` in `server/errors.ts`, and one helper in `server.ts` that maps it to the replies in `contracts/http-api.md`. Keep existing error handling for other errors
 - [ ] T005 Add shared helpers in `server/openshieldStore.ts` to list outstanding live firewall and DNS blocks, optionally by service, normalised address or domain, using the outstanding block definition in `data-model.md`
-- [ ] T006 Add failing tests in `tests/dnsSafety.test.ts` for AdGuard read timeout, HTTP error and malformed list. Each must fail without calling `set_rules`; an empty but valid list must still work (FR-003, SC-006)
-- [ ] T007 Throw before writing when the current AdGuard rules cannot be read or are not a list in `server/adapters/dnsAdapters.ts` (FR-003)
+- [X] T006 Add failing tests in `tests/dnsSafety.test.ts` for AdGuard read timeout, HTTP error and malformed list. Each must fail without calling `set_rules`; an empty but valid list must still work (FR-003, SC-006)
+- [X] T007 Throw before writing when the current AdGuard rules cannot be read or are not a list in `server/adapters/dnsAdapters.ts` (FR-003)
 
 **Checkpoint**: Types compile, existing tests pass unchanged, and a failed AdGuard read cannot erase rules
 
@@ -157,7 +157,7 @@ description: "Task list for security and containment safety hardening"
 - [ ] T041 [P] [US5] Add failing tests in `tests/credentialSafety.test.ts` for changed protocol, host and port, webhook and SMTP changes, restore, a new secret in the same request, a Telegram chat change, and every environment credential in `contracts/configuration.md` (FR-013, FR-014, SC-005)
 - [ ] T042 [P] [US5] Add failing tests in `node-fastapi/tests/test_app.py` for every companion node result in `contracts/http-api.md`, on every `/api/v1` route, and update existing requests to send a test token (FR-018)
 - [ ] T043 [P] [US5] Add failing tests in `tests/deploymentSafety.test.ts` for local node binding, the shared token, and the OPNsense and CrowdSec credentials with their URL variables in the main service (FR-002, FR-014, FR-019)
-- [ ] T044 [US5] Add failing tests in `tests/deploymentSafety.test.ts` for no tracked files under `public/assets/aistudio/` or `.openshield-data/`, and for the ignore rule (FR-020)
+- [X] T044 [US5] Add failing tests in `tests/deploymentSafety.test.ts` for no tracked files under `public/assets/aistudio/` or `.openshield-data/`, and for the ignore rule (FR-020)
 
 ### Implementation for User Story 5
 
@@ -167,7 +167,7 @@ description: "Task list for security and containment safety hardening"
 - [ ] T048 [P] [US5] Require the token on every `/api/v1` route with a constant-time comparison, and remove the database path from health replies in `node-fastapi/app.py` (FR-018)
 - [ ] T049 [US5] Send the ingest token to the companion node from `server/adapters/openwrtAdapter.ts` only when its URL matches `OPENSHIELD_NODE_URL` (FR-014, FR-018)
 - [ ] T050 [US5] After T045 and T046, add the OPNsense and CrowdSec credentials and URL variables, shared node token and `OPENSHIELD_NODE_BIND` to `docker-compose.yml` and `.env.example`. Document them, the upgrade steps and node access in `README.md` in the same change (FR-002, FR-014, FR-018, FR-019)
-- [ ] T051 [P] [US5] After T044, delete `public/assets/aistudio/`, untrack `.openshield-data/openshield.sqlite3-wal` without deleting the local file, and add `.openshield-data/` to `.gitignore`. Do not rewrite git history (FR-020)
+- [X] T051 [P] [US5] After T044, delete `public/assets/aistudio/`, untrack `.openshield-data/openshield.sqlite3-wal` without deleting the local file, and add `.openshield-data/` to `.gitignore`. Do not rewrite git history (FR-020)
 
 **Checkpoint**: All user stories work
 
