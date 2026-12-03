@@ -14,3 +14,6 @@ coverage/
 skills-lock.json
 
 __pycache__/
+
+# Local database: may hold network data and credentials
+.openshield-data/
