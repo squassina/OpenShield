@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GatewayEnforcementDetail, IntegrationAdapter } from '../src/types/openshield.ts';
-import { addTemporaryDnsBlock, pushDnsRuleLive, removeTemporaryDnsBlock } from '../server/adapters/dnsAdapters.ts';
+import {
+  addTemporaryDnsBlock,
+  pushDnsRuleLive,
+  removeTemporaryDnsBlock,
+  syncAdguardLive,
+  syncPiholeLive,
+} from '../server/adapters/dnsAdapters.ts';
 import { FakeNetwork, type FakeGateway } from './helpers/fakeGateways.ts';
 
 const OWNER_RULES = ['||owner-blocked.test^', '@@||owner-allowed.test^', '! owner comment'];
@@ -192,4 +198,96 @@ it('leaves a disabled Pi-hole rule alone', async () => {
   vi.unstubAllGlobals();
   expect(result).toMatchObject({ status: 'failed', ruleCreated: false });
   expect(server.writes).toEqual([]);
+});
+
+describe('US1 Pi-hole sessions', () => {
+  let pihole: FakeGateway;
+  beforeEach(() => {
+    const network = new FakeNetwork();
+    pihole = network.add('pihole', 'http://dns.test');
+    vi.stubGlobal('fetch', network.fetch);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const sync = (secret?: string) => syncPiholeLive('http://dns.test', 'dns', 'Pi-hole', { secret });
+  const push = (status: 'blocked' | 'allowed' | 'monitored') =>
+    pushDnsRuleLive('pihole-v6', 'Pi-hole', 'http://dns.test', 'ads.test', status, { secret: 'secret' });
+  const logins = () => pihole.calls.filter((call) => call.path === '/api/auth' && call.method === 'POST');
+
+  it('are closed after each of 50 syncs', async () => {
+    for (let i = 0; i < 50; i += 1) await sync('secret');
+    expect(logins()).toHaveLength(50);
+    expect(pihole.piholeSessions.size).toBe(0);
+  });
+
+  it('are closed after a failed read', async () => {
+    pihole.override = (path) => (path === '/api/stats/summary' ? { status: 500 } : undefined);
+    await expect(sync('secret')).rejects.toThrow('HTTP 500');
+    expect(logins()).toHaveLength(1);
+    expect(pihole.piholeSessions.size).toBe(0);
+  });
+
+  it('are closed after a manual rule change, also when it fails', async () => {
+    for (const status of ['blocked', 'allowed', 'monitored'] as const) await push(status);
+    pihole.override = (path, method) =>
+      path.startsWith('/api/domains/') && method === 'POST' ? { status: 500 } : undefined;
+    await expect(push('blocked')).rejects.toThrow('HTTP 500');
+    expect(logins()).toHaveLength(4);
+    expect(pihole.piholeSessions.size).toBe(0);
+  });
+
+  it('do not change the result when the logout fails', async () => {
+    const replies = [() => ({ status: 500 }), () => { throw new TypeError('fetch failed'); }];
+    for (const reply of replies) {
+      pihole.override = (path, method) => (path === '/api/auth' && method === 'DELETE' ? reply() : undefined);
+      expect((await sync('secret')).summaryNote).toContain('2 consultas');
+    }
+  });
+
+  it('report why a login was refused, without trying the password as a session', async () => {
+    await expect(sync('wrong')).rejects.toThrow(/HTTP 401.*password incorrect/);
+    for (let i = 0; i < 16; i += 1) pihole.piholeSessions.add(`owner-${i}`);
+    await expect(sync('secret')).rejects.toThrow(/HTTP 429.*API seats exceeded/);
+    await expect(push('blocked')).rejects.toThrow('HTTP 429');
+    expect(pihole.calls.every((call) => call.path === '/api/auth' && call.method === 'POST')).toBe(true);
+    expect(pihole.piholeSessions.size).toBe(16);
+  });
+
+  it('use the password directly only when the login route does not exist', async () => {
+    pihole.piholeSessions.add('secret');
+    pihole.override = (path, method) => (path === '/api/auth' && method === 'POST' ? { status: 404 } : undefined);
+    await sync('secret');
+    expect([...pihole.piholeSessions]).toEqual(['secret']);
+  });
+
+  it('are not needed when Pi-hole has no password', async () => {
+    pihole.override = (path, method) => {
+      if (path === '/api/auth' && method === 'POST') return { json: { session: { valid: true, sid: null } } };
+      return path === '/api/stats/summary' ? { json: { queries: { total: 2, blocked: 1 } } } : undefined;
+    };
+    await sync('secret');
+    await sync();
+    expect(pihole.calls.some((call) => call.method === 'DELETE')).toBe(false);
+  });
+});
+
+it.each([
+  ['NotFilteredNotFound', false],
+  ['NotFilteredWhiteList', false],
+  ['Rewrite', false],
+  ['FilteredBlackList', true],
+  ['FilteredSafeBrowsing', true],
+])('US1 AdGuard Home reason %s is blocked: %s', async (reason, blocked) => {
+  const network = new FakeNetwork();
+  network.add('adguard', 'http://adguard.test').adguardQueries = [
+    { question: { name: 'site.test' }, client: '192.0.2.5', reason, time: '2026-01-01T00:00:00Z' },
+  ];
+  vi.stubGlobal('fetch', network.fetch);
+  const result = await syncAdguardLive('http://adguard.test', 'dns').finally(() => vi.unstubAllGlobals());
+  expect(result.insights).toMatchObject([
+    blocked
+      ? { blockedCount: 1, listStatus: 'blocked', classification: 'tracker' }
+      : { blockedCount: 0, listStatus: 'monitored', classification: 'benign' },
+  ]);
+  expect(result.clientStats).toMatchObject([{ ip: '192.0.2.5', queries: 1, blocked: blocked ? 1 : 0 }]);
 });

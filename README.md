@@ -247,7 +247,7 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
 
 | Serviço (`kind`) | Endpoints consultados | O que configurar no host do serviço |
 | --- | --- | --- |
-| **Pi-hole DNS** (`pihole-v6`) | `/api/auth`, `/api/stats/summary`, `/api/queries`, `/api/domains/{deny\|allow}/exact` | Requer **Pi-hole v6** (API REST nativa). Gere uma **App Password / Token** em *Settings → API* e cole no campo de credencial. Você pode cadastrar vários Pi-holes (ex.: primário + secundário) e as regras DNS serão aplicadas em todos os ativos. |
+| **Pi-hole DNS** (`pihole-v6`) | `/api/auth`, `/api/stats/summary`, `/api/queries`, `/api/domains/{deny\|allow}/exact` | Requer **Pi-hole v6** (API REST nativa). Gere uma **App Password / Token** em *Settings → API* e cole no campo de credencial. O OpenShield encerra a sessão após cada uso, para não ocupar as 16 sessões que o Pi-hole permite por padrão. Você pode cadastrar vários Pi-holes (ex.: primário + secundário) e as regras DNS serão aplicadas em todos os ativos. |
 | **AdGuard Home** (`adguard-home`) | `/control/status`, `/control/querylog`, `/control/filtering/status`, `/control/filtering/set_rules` | Nenhuma instalação extra. Informe URL (ex.: `http://192.168.1.13:3000`), usuário e senha admin do AdGuard Home. |
 | **Technitium DNS** (`technitium-dns`) | `/api/dashboard/stats/get`, `/api/blocked/add`, `/api/allowed/add`, `/api/blocked/delete` | Nenhuma instalação extra. Gere um **API Token** no painel do Technitium (porta padrão `5380`). |
 

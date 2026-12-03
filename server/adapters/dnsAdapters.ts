@@ -5,7 +5,7 @@ import type {
   IntegrationAdapter,
   OpenShieldEventV1,
 } from '../../src/types/openshield.ts';
-import { boundedFetchJson } from './httpClient.ts';
+import { boundedFetchJson, boundedFetchText } from './httpClient.ts';
 
 export interface ClientQueryStats {
   ip?: string;
@@ -23,28 +23,110 @@ export interface DnsSyncResult {
 
 const IPV4_SIMPLE_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
-async function resolvePiholeHeaders(baseUrl: string, password?: string): Promise<Record<string, string>> {
-  if (!password) return {};
+/** Logs in to Pi-hole, runs the task and always logs out, because Pi-hole allows only a few open sessions. */
+async function withPiholeSession<T>(
+  name: string,
+  baseUrl: string,
+  password: string | undefined,
+  task: (headers: Record<string, string>) => Promise<T>,
+): Promise<T> {
+  if (!password) return task({});
 
-  // Attempt Pi-hole v6 session authentication (/api/auth), fallback to direct SID header
+  // Read as text, because a server without this route can answer with an HTML page.
+  const login = await boundedFetchText(`${baseUrl}/api/auth`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+    timeoutMs: 4000,
+  });
+  if (login.status === 404) return task({ 'X-FTL-SID': password });
+
+  let reply: {
+    session?: { sid?: string | null; valid?: boolean; message?: string | null };
+    error?: { message?: string };
+  } | null = null;
   try {
-    const authRes = await boundedFetchJson<{ session?: { sid?: string; valid?: boolean } }>(
-      `${baseUrl}/api/auth`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ password }),
-        timeoutMs: 4000,
-      },
-    );
-    if (authRes.ok && authRes.data.session?.sid) {
-      return { 'X-FTL-SID': authRes.data.session.sid };
-    }
+    reply = JSON.parse(login.text);
   } catch {
-    // Fallback to direct SID/token header if /api/auth is not exposed
+    // Reported below as a refused login.
   }
+  if (!login.ok || !reply?.session?.valid) {
+    const reason = reply?.error?.message ?? reply?.session?.message ?? 'resposta inválida';
+    throw new Error(`${name} recusou o login (HTTP ${login.status}): ${reason}.`);
+  }
+  // A Pi-hole without a password accepts the login but opens no session.
+  if (!reply.session.sid) return task({});
 
-  return { 'X-FTL-SID': password };
+  const headers = { 'X-FTL-SID': reply.session.sid };
+  try {
+    return await task(headers);
+  } finally {
+    await boundedFetchText(`${baseUrl}/api/auth`, { method: 'DELETE', headers, timeoutMs: 2000 }).catch(() => undefined);
+  }
 }
+
+interface DnsQuery {
+  domain: string;
+  blocked: boolean;
+  clientIp?: string;
+  clientName?: string;
+  queriedAt: string;
+}
+
+/** Counts queries per client, and per client and domain. */
+function groupDnsQueries(
+  queries: DnsQuery[],
+  unknownClient: string,
+): { insights: DnsInsight[]; clientStats: Map<string, ClientQueryStats> } {
+  const grouped = new Map<string, DnsInsight>();
+  const clientStats = new Map<string, ClientQueryStats>();
+
+  for (const { domain, blocked, clientIp, clientName, queriedAt } of queries) {
+    if (!domain) continue;
+    const clientLabel = clientName || clientIp || unknownClient;
+    const clientKey = clientIp || clientLabel.toLowerCase();
+
+    const stat = clientStats.get(clientKey) ?? { ip: clientIp, hostname: clientName, queries: 0, blocked: 0 };
+    stat.queries += 1;
+    if (blocked) stat.blocked += 1;
+    clientStats.set(clientKey, stat);
+
+    const groupKey = `${clientKey}|${domain}`;
+    const existing = grouped.get(groupKey);
+    if (existing) {
+      existing.queriesCount += 1;
+      if (blocked) {
+        existing.blockedCount += 1;
+        existing.listStatus = 'blocked';
+        existing.classification = 'tracker';
+        existing.category = 'Telemetria & Rastreador';
+      }
+      if (Date.parse(queriedAt) > Date.parse(existing.lastQueriedAt)) {
+        existing.lastQueriedAt = queriedAt;
+      }
+    } else if (grouped.size < 80) {
+      grouped.set(groupKey, {
+        id: `dns-live-${crypto.createHash('sha1').update(groupKey).digest('hex').slice(0, 8)}`,
+        domain,
+        category: blocked ? 'Telemetria & Rastreador' : 'Serviço Local',
+        classification: blocked ? 'tracker' : 'benign',
+        deviceId: 'lan-client',
+        deviceHostname: clientLabel,
+        deviceIp: clientIp,
+        queriesCount: 1,
+        blockedCount: blocked ? 1 : 0,
+        listStatus: blocked ? 'blocked' : 'monitored',
+        lastQueriedAt: queriedAt,
+      });
+    }
+  }
+  return { insights: [...grouped.values()], clientStats };
+}
+
+const trimmed = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim() ? value.trim() : undefined;
+
+const domainName = (value: unknown): string => String(value ?? '').trim().toLowerCase();
 
 export async function syncPiholeLive(
   endpointUrl: string,
@@ -52,13 +134,21 @@ export async function syncPiholeLive(
   adapterName: string,
   credentials?: { secret?: string },
 ): Promise<DnsSyncResult> {
-  const baseUrl = (endpointUrl || process.env.OPENSHIELD_PIHOLE_URL || '').replace(/\/api.*$/, '');
+  const baseUrl = dnsBaseUrl('pihole-v6', endpointUrl);
   if (!baseUrl) {
     throw new Error(`URL do servidor ${adapterName} não configurada.`);
   }
+  return withPiholeSession(adapterName, baseUrl, credentials?.secret, (headers) =>
+    readPiholeQueries(baseUrl, integrationId, adapterName, headers),
+  );
+}
 
-  const headers = await resolvePiholeHeaders(baseUrl, credentials?.secret);
-
+async function readPiholeQueries(
+  baseUrl: string,
+  integrationId: string,
+  adapterName: string,
+  headers: Record<string, string>,
+): Promise<DnsSyncResult> {
   const statsRes = await boundedFetchJson<Record<string, unknown>>(
     `${baseUrl}/api/stats/summary`,
     { headers, timeoutMs: 5000 },
@@ -74,8 +164,8 @@ export async function syncPiholeLive(
   const total = Number(queriesObj.total ?? queriesObj.dns_queries_today ?? 0);
   const blocked = Number(queriesObj.blocked ?? queriesObj.ads_blocked_today ?? 0);
 
-  const insights: DnsInsight[] = [];
-  const clientStatsMap = new Map<string, ClientQueryStats>();
+  let insights: DnsInsight[] = [];
+  let clientStats = new Map<string, ClientQueryStats>();
   try {
     const qRes = await boundedFetchJson<{
       queries?: Array<{
@@ -87,73 +177,17 @@ export async function syncPiholeLive(
     }>(`${baseUrl}/api/queries?length=500`, { headers, timeoutMs: 5000 });
 
     if (qRes.ok && Array.isArray(qRes.data.queries)) {
-      const grouped = new Map<string, DnsInsight>();
-      for (const entry of qRes.data.queries) {
-        const domain = String(entry.domain ?? '').trim().toLowerCase();
-        if (!domain) continue;
-        const rawStatus = String(entry.status ?? '').toUpperCase();
-        const isBlocked =
-          rawStatus.includes('GRAVITY') ||
-          rawStatus.includes('DENY') ||
-          rawStatus.includes('BLOCKED') ||
-          rawStatus.includes('REGEX');
-
-        const clientIp =
-          typeof entry.client?.ip === 'string' && entry.client.ip.trim()
-            ? entry.client.ip.trim()
-            : undefined;
-        const clientName =
-          typeof entry.client?.name === 'string' && entry.client.name.trim()
-            ? entry.client.name.trim()
-            : undefined;
-        const clientLabel = clientName || clientIp || 'cliente-lan';
-        const clientKey = clientIp || clientLabel.toLowerCase();
-
-        const cStat = clientStatsMap.get(clientKey) ?? {
-          ip: clientIp,
-          hostname: clientName,
-          queries: 0,
-          blocked: 0,
+      const queries = qRes.data.queries.map((entry) => {
+        const status = String(entry.status ?? '').toUpperCase();
+        return {
+          domain: domainName(entry.domain),
+          blocked: ['GRAVITY', 'DENY', 'BLOCKED', 'REGEX'].some((word) => status.includes(word)),
+          clientIp: trimmed(entry.client?.ip),
+          clientName: trimmed(entry.client?.name),
+          queriedAt: (typeof entry.time === 'number' ? new Date(entry.time * 1000) : new Date()).toISOString(),
         };
-        cStat.queries += 1;
-        if (isBlocked) cStat.blocked += 1;
-        clientStatsMap.set(clientKey, cStat);
-
-        const groupKey = `${clientKey}|${domain}`;
-        const queriedIso =
-          typeof entry.time === 'number'
-            ? new Date(entry.time * 1000).toISOString()
-            : new Date().toISOString();
-
-        const existing = grouped.get(groupKey);
-        if (existing) {
-          existing.queriesCount += 1;
-          if (isBlocked) {
-            existing.blockedCount += 1;
-            existing.listStatus = 'blocked';
-            existing.classification = 'tracker';
-            existing.category = 'Telemetria & Rastreador';
-          }
-          if (Date.parse(queriedIso) > Date.parse(existing.lastQueriedAt)) {
-            existing.lastQueriedAt = queriedIso;
-          }
-        } else if (grouped.size < 80) {
-          grouped.set(groupKey, {
-            id: `dns-live-${crypto.createHash('sha1').update(groupKey).digest('hex').slice(0, 8)}`,
-            domain,
-            category: isBlocked ? 'Telemetria & Rastreador' : 'Serviço Local',
-            classification: isBlocked ? 'tracker' : 'benign',
-            deviceId: 'lan-client',
-            deviceHostname: clientLabel,
-            deviceIp: clientIp,
-            queriesCount: 1,
-            blockedCount: isBlocked ? 1 : 0,
-            listStatus: isBlocked ? 'blocked' : 'monitored',
-            lastQueriedAt: queriedIso,
-          });
-        }
-      }
-      insights.push(...grouped.values());
+      });
+      ({ insights, clientStats } = groupDnsQueries(queries, 'cliente-lan'));
     }
   } catch {
     // Graceful fallback if /api/queries is unavailable
@@ -180,7 +214,7 @@ export async function syncPiholeLive(
   return {
     events: [event],
     insights,
-    clientStats: [...clientStatsMap.values()],
+    clientStats: [...clientStats.values()],
     summaryNote: `${adapterName} sincronizado (${total} consultas / ${blocked} bloqueadas).`,
   };
 }
@@ -219,66 +253,21 @@ export async function syncAdguardLive(
   }>(`${baseUrl}/control/querylog?limit=100`, { headers, timeoutMs: 5000 });
 
   const entries = Array.isArray(qlogRes.data.data) ? qlogRes.data.data : [];
-  const grouped = new Map<string, DnsInsight>();
-  const clientStatsMap = new Map<string, ClientQueryStats>();
-
-  for (const entry of entries) {
-    const domain = String(entry.question?.name ?? '').trim().toLowerCase();
-    if (!domain) continue;
-    const isBlocked = String(entry.reason ?? '').toLowerCase().includes('filtered');
-    const rawClient = String(entry.client ?? '').trim();
-    const clientIp = IPV4_SIMPLE_REGEX.test(rawClient) ? rawClient : undefined;
-    const clientName =
-      typeof entry.client_info?.name === 'string' && entry.client_info.name.trim()
-        ? entry.client_info.name.trim()
-        : !clientIp && rawClient
-          ? rawClient
-          : undefined;
-    const clientLabel = clientName || clientIp || 'cliente-lan';
-    const clientKey = clientIp || clientLabel.toLowerCase();
-
-    const cStat = clientStatsMap.get(clientKey) ?? {
-      ip: clientIp,
-      hostname: clientName,
-      queries: 0,
-      blocked: 0,
-    };
-    cStat.queries += 1;
-    if (isBlocked) cStat.blocked += 1;
-    clientStatsMap.set(clientKey, cStat);
-
-    const groupKey = `${clientKey}|${domain}`;
-    const queriedIso = entry.time || new Date().toISOString();
-    const existing = grouped.get(groupKey);
-    if (existing) {
-      existing.queriesCount += 1;
-      if (isBlocked) {
-        existing.blockedCount += 1;
-        existing.listStatus = 'blocked';
-        existing.classification = 'tracker';
-        existing.category = 'Telemetria & Rastreador';
-      }
-      if (Date.parse(queriedIso) > Date.parse(existing.lastQueriedAt)) {
-        existing.lastQueriedAt = queriedIso;
-      }
-    } else if (grouped.size < 80) {
-      grouped.set(groupKey, {
-        id: `dns-live-${crypto.createHash('sha1').update(groupKey).digest('hex').slice(0, 8)}`,
-        domain,
-        category: isBlocked ? 'Telemetria & Rastreador' : 'Serviço Local',
-        classification: isBlocked ? 'tracker' : 'benign',
-        deviceId: 'lan-client',
-        deviceHostname: clientLabel,
-        deviceIp: clientIp,
-        queriesCount: 1,
-        blockedCount: isBlocked ? 1 : 0,
-        listStatus: isBlocked ? 'blocked' : 'monitored',
-        lastQueriedAt: queriedIso,
-      });
-    }
-  }
-
-  const insights = [...grouped.values()];
+  const { insights, clientStats } = groupDnsQueries(
+    entries.map((entry) => {
+      const client = String(entry.client ?? '').trim();
+      const clientIp = IPV4_SIMPLE_REGEX.test(client) ? client : undefined;
+      return {
+        domain: domainName(entry.question?.name),
+        // Allowed queries have reasons such as NotFilteredNotFound.
+        blocked: String(entry.reason ?? '').startsWith('Filtered'),
+        clientIp,
+        clientName: trimmed(entry.client_info?.name) ?? (clientIp ? undefined : client || undefined),
+        queriedAt: entry.time || new Date().toISOString(),
+      };
+    }),
+    'cliente-lan',
+  );
 
   const event: OpenShieldEventV1 = {
     eventId: `ev-${crypto.randomUUID().slice(0, 8)}`,
@@ -298,7 +287,7 @@ export async function syncAdguardLive(
   return {
     events: [event],
     insights,
-    clientStats: [...clientStatsMap.values()],
+    clientStats: [...clientStats.values()],
     summaryNote: `AdGuard Home sincronizado (${entries.length} consultas recentes).`,
   };
 }
@@ -333,8 +322,8 @@ export async function syncTechnitiumLive(
   const stats = res.data.response?.stats ?? {};
   const total = Number(stats.totalQueries ?? 0);
   const blocked = Number(stats.totalBlocked ?? 0);
-  const insights: DnsInsight[] = [];
-  const clientStatsMap = new Map<string, ClientQueryStats>();
+  let insights: DnsInsight[] = [];
+  let clientStats = new Map<string, ClientQueryStats>();
 
   // Optional per-client query log enrichment (/api/logs/query)
   try {
@@ -352,71 +341,20 @@ export async function syncTechnitiumLive(
     }>(`${baseUrl}/api/logs/query?entriesPerPage=200${tokenParam}`, { timeoutMs: 4500 });
 
     const entries = Array.isArray(qRes.data.response?.entries) ? qRes.data.response.entries : [];
-    const grouped = new Map<string, DnsInsight>();
-
-    for (const entry of entries) {
-      const domain = String(entry.qname ?? '').trim().toLowerCase();
-      if (!domain) continue;
-      const respType = String(entry.responseType ?? '').toLowerCase();
-      const isBlocked = respType.includes('blocked');
-      const clientIp =
-        typeof entry.clientIpAddress === 'string' && entry.clientIpAddress.trim()
-          ? entry.clientIpAddress.trim()
-          : undefined;
-      const clientName =
-        typeof entry.clientName === 'string' && entry.clientName.trim()
-          ? entry.clientName.trim()
-          : undefined;
-      const clientLabel = clientName || clientIp || adapterName;
-      const clientKey = clientIp || clientLabel.toLowerCase();
-
-      const cStat = clientStatsMap.get(clientKey) ?? {
-        ip: clientIp,
-        hostname: clientName,
-        queries: 0,
-        blocked: 0,
-      };
-      cStat.queries += 1;
-      if (isBlocked) cStat.blocked += 1;
-      clientStatsMap.set(clientKey, cStat);
-
-      const groupKey = `${clientKey}|${domain}`;
-      const queriedIso = entry.timestamp || new Date().toISOString();
-      const existing = grouped.get(groupKey);
-      if (existing) {
-        existing.queriesCount += 1;
-        if (isBlocked) {
-          existing.blockedCount += 1;
-          existing.listStatus = 'blocked';
-          existing.classification = 'tracker';
-          existing.category = 'Telemetria & Rastreador';
-        }
-        if (Date.parse(queriedIso) > Date.parse(existing.lastQueriedAt)) {
-          existing.lastQueriedAt = queriedIso;
-        }
-      } else if (grouped.size < 80) {
-        grouped.set(groupKey, {
-          id: `dns-live-${crypto.createHash('sha1').update(groupKey).digest('hex').slice(0, 8)}`,
-          domain,
-          category: isBlocked ? 'Telemetria & Rastreador' : 'Serviço Local',
-          classification: isBlocked ? 'tracker' : 'benign',
-          deviceId: 'lan-client',
-          deviceHostname: clientLabel,
-          deviceIp: clientIp,
-          queriesCount: 1,
-          blockedCount: isBlocked ? 1 : 0,
-          listStatus: isBlocked ? 'blocked' : 'monitored',
-          lastQueriedAt: queriedIso,
-        });
-      }
-    }
-    insights.push(...grouped.values());
+    const queries = entries.map((entry) => ({
+      domain: domainName(entry.qname),
+      blocked: String(entry.responseType ?? '').toLowerCase().includes('blocked'),
+      clientIp: trimmed(entry.clientIpAddress),
+      clientName: trimmed(entry.clientName),
+      queriedAt: entry.timestamp || new Date().toISOString(),
+    }));
+    ({ insights, clientStats } = groupDnsQueries(queries, adapterName));
   } catch {
     // Query Logs app/endpoint optional on Technitium
   }
 
   // Optional Top Clients stats (/api/dashboard/stats/getTopClients)
-  if (clientStatsMap.size === 0) {
+  if (clientStats.size === 0) {
     try {
       const tcRes = await boundedFetchJson<{
         status?: string;
@@ -435,7 +373,7 @@ export async function syncTechnitiumLive(
         const ip = IPV4_SIMPLE_REGEX.test(rawIpOrName) ? rawIpOrName : undefined;
         const hostname = c.domain?.trim() || (!ip ? rawIpOrName : undefined);
         const key = ip || (hostname ?? rawIpOrName).toLowerCase();
-        clientStatsMap.set(key, {
+        clientStats.set(key, {
           ip,
           hostname,
           queries: Number(c.hits ?? 0),
@@ -490,13 +428,13 @@ export async function syncTechnitiumLive(
     severity: 'info',
     dataSource: 'live',
     summary: `Sincronização real (${adapterName}): ${total} consultas e ${blocked} bloqueios nas últimas 24h.`,
-    payload: { totalQueries: total, blockedQueries: blocked, sampledClients: clientStatsMap.size },
+    payload: { totalQueries: total, blockedQueries: blocked, sampledClients: clientStats.size },
   };
 
   return {
     events: [event],
     insights,
-    clientStats: [...clientStatsMap.values()],
+    clientStats: [...clientStats.values()],
     summaryNote: `${adapterName} sincronizado (${total} consultas / ${blocked} bloqueadas).`,
   };
 }
@@ -567,11 +505,15 @@ interface DnsRuleClient {
   read: () => Promise<DnsDomainRules>;
   add: () => Promise<void>;
   remove: () => Promise<void>;
-  close?: () => Promise<unknown>;
 }
 
-async function openPiholeRules(name: string, baseUrl: string, domain: string, credentials: DnsCredentials): Promise<DnsRuleClient> {
-  const headers = await resolvePiholeHeaders(baseUrl, credentials.secret);
+function openPiholeRules(
+  name: string,
+  baseUrl: string,
+  domain: string,
+  _credentials: DnsCredentials,
+  headers: Record<string, string>,
+): DnsRuleClient {
   const list = async (type: 'deny' | 'allow') => {
     const res = await boundedFetchJson<{ domains?: Array<{ domain?: string; enabled?: boolean }> }>(
       `${baseUrl}/api/domains/${type}/exact/${encodeURIComponent(domain)}`,
@@ -607,8 +549,6 @@ async function openPiholeRules(name: string, baseUrl: string, domain: string, cr
       );
       if (!res.ok) throw new Error(`${name} recusou a remoção da regra DNS (HTTP ${res.status}).`);
     },
-    // Pi-hole allows few open sessions, and a removal can be retried for hours.
-    close: () => boundedFetchJson(`${baseUrl}/api/auth`, { method: 'DELETE', headers, timeoutMs: 2000 }),
   };
 }
 
@@ -662,7 +602,13 @@ function openTechnitiumRules(name: string, baseUrl: string, domain: string, cred
 
 const DNS_RULE_CLIENTS: Record<
   string,
-  (name: string, baseUrl: string, domain: string, credentials: DnsCredentials) => DnsRuleClient | Promise<DnsRuleClient>
+  (
+    name: string,
+    baseUrl: string,
+    domain: string,
+    credentials: DnsCredentials,
+    piholeHeaders: Record<string, string>,
+  ) => DnsRuleClient
 > = {
   'pihole-v6': openPiholeRules,
   'adguard-home': openAdguardRules,
@@ -681,13 +627,10 @@ function withDnsRules<T>(
   task: (rules: DnsRuleClient) => Promise<T>,
 ): Promise<T> {
   const baseUrl = dnsBaseUrl(server.kind, server.liveEndpointUrl);
-  return runOnDnsServer(baseUrl, async () => {
-    const rules = await DNS_RULE_CLIENTS[server.kind](server.name, baseUrl, domain.trim().toLowerCase(), credentials);
-    try {
-      return await task(rules);
-    } finally {
-      await rules.close?.().catch(() => undefined);
-    }
+  return runOnDnsServer(baseUrl, () => {
+    const run = (piholeHeaders: Record<string, string>) =>
+      task(DNS_RULE_CLIENTS[server.kind](server.name, baseUrl, domain.trim().toLowerCase(), credentials, piholeHeaders));
+    return server.kind === 'pihole-v6' ? withPiholeSession(server.name, baseUrl, credentials.secret, run) : run({});
   });
 }
 
@@ -759,6 +702,45 @@ export async function pushDnsRuleLive(
   return runOnDnsServer(dnsBaseUrl(kind, endpointUrl), () => writeManualDnsRule(...args));
 }
 
+async function writePiholeRule(
+  adapterName: string,
+  baseUrl: string,
+  domain: string,
+  listStatus: DnsInsight['listStatus'],
+  headers: Record<string, string>,
+): Promise<string> {
+  if (listStatus === 'blocked' || listStatus === 'allowed') {
+    const listType = listStatus === 'blocked' ? 'deny' : 'allow';
+    const res = await boundedFetchJson(`${baseUrl}/api/domains/${listType}/exact`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        domain,
+        comment: 'Gerenciado pelo OpenShield',
+        enabled: true,
+      }),
+      timeoutMs: 5000,
+    });
+    if (!res.ok) {
+      throw new Error(`${adapterName} recusou regra DNS (HTTP ${res.status}).`);
+    }
+    return `${adapterName}: domínio adicionado à lista ${listType}`;
+  }
+
+  // Reverting to monitored: best-effort remove from deny/allow exact lists
+  for (const listType of ['deny', 'allow']) {
+    try {
+      await boundedFetchJson(
+        `${baseUrl}/api/domains/${listType}/exact/${encodeURIComponent(domain)}`,
+        { method: 'DELETE', headers, timeoutMs: 4000 },
+      );
+    } catch {
+      // Ignore if domain was not on that list
+    }
+  }
+  return `${adapterName}: regra temporária removida (modo monitorado)`;
+}
+
 async function writeManualDnsRule(
   kind: string,
   adapterName: string,
@@ -769,38 +751,9 @@ async function writeManualDnsRule(
 ): Promise<string> {
   if (kind === 'pihole-v6') {
     const baseUrl = dnsBaseUrl(kind, endpointUrl);
-    const headers = await resolvePiholeHeaders(baseUrl, credentials?.secret);
-
-    if (listStatus === 'blocked' || listStatus === 'allowed') {
-      const listType = listStatus === 'blocked' ? 'deny' : 'allow';
-      const res = await boundedFetchJson(`${baseUrl}/api/domains/${listType}/exact`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          domain,
-          comment: 'Gerenciado pelo OpenShield',
-          enabled: true,
-        }),
-        timeoutMs: 5000,
-      });
-      if (!res.ok) {
-        throw new Error(`${adapterName} recusou regra DNS (HTTP ${res.status}).`);
-      }
-      return `${adapterName}: domínio adicionado à lista ${listType}`;
-    }
-
-    // Reverting to monitored: best-effort remove from deny/allow exact lists
-    for (const listType of ['deny', 'allow']) {
-      try {
-        await boundedFetchJson(
-          `${baseUrl}/api/domains/${listType}/exact/${encodeURIComponent(domain)}`,
-          { method: 'DELETE', headers, timeoutMs: 4000 },
-        );
-      } catch {
-        // Ignore if domain was not on that list
-      }
-    }
-    return `${adapterName}: regra temporária removida (modo monitorado)`;
+    return withPiholeSession(adapterName, baseUrl, credentials?.secret, (headers) =>
+      writePiholeRule(adapterName, baseUrl, domain, listStatus, headers),
+    );
   }
 
   if (kind === 'adguard-home') {
