@@ -23,8 +23,7 @@ export interface DnsSyncResult {
 
 const IPV4_SIMPLE_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
-async function resolvePiholeHeaders(baseUrl: string, secret?: string): Promise<Record<string, string>> {
-  const password = secret || process.env.OPENSHIELD_PIHOLE_PASSWORD;
+async function resolvePiholeHeaders(baseUrl: string, password?: string): Promise<Record<string, string>> {
   if (!password) return {};
 
   // Attempt Pi-hole v6 session authentication (/api/auth), fallback to direct SID header
@@ -192,8 +191,8 @@ export async function syncAdguardLive(
   credentials?: { username?: string; secret?: string },
 ): Promise<DnsSyncResult> {
   const baseUrl = (endpointUrl || process.env.OPENSHIELD_ADGUARD_URL || '').replace(/\/control.*$/, '');
-  const user = credentials?.username || process.env.OPENSHIELD_ADGUARD_USERNAME;
-  const pass = credentials?.secret || process.env.OPENSHIELD_ADGUARD_PASSWORD;
+  const user = credentials?.username;
+  const pass = credentials?.secret;
 
   const headers: Record<string, string> = {};
   if (user && pass) {
@@ -522,8 +521,8 @@ function runOnDnsServer<T>(baseUrl: string, task: () => Promise<T>): Promise<T> 
 }
 
 function adguardHeaders(credentials?: DnsCredentials): Record<string, string> {
-  const user = credentials?.username || process.env.OPENSHIELD_ADGUARD_USERNAME;
-  const pass = credentials?.secret || process.env.OPENSHIELD_ADGUARD_PASSWORD;
+  const user = credentials?.username;
+  const pass = credentials?.secret;
   if (!user || !pass) return {};
   return { Authorization: `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}` };
 }

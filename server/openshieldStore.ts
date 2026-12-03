@@ -72,7 +72,7 @@ import { correlateEventIntoIncidents } from './correlator.ts';
 import { OpenShieldError } from './errors.ts';
 import { buildSanitizedContext, runSanitizedCloudInvestigation } from './geminiSanitizer.ts';
 import { deliverNotification, type AlertDispatchPayload } from './notifier.ts';
-import { isSameDestination } from './credentials.ts';
+import { isSameAlertDestination, isSameDestination, resolveCredential, type Credential } from './credentials.ts';
 import { SqlitePersistence } from './persistence.ts';
 import { assertNotProtected } from './protectedAddresses.ts';
 
@@ -239,34 +239,23 @@ export class OpenShieldStore {
     }
   }
 
-  private hasEnvFallback(adapter: IntegrationAdapter): { hasSecret: boolean; usernameHint?: string } {
-    if (adapter.kind === 'openwrt-rpcd') {
-      return {
-        hasSecret: Boolean(process.env.OPENSHIELD_OPENWRT_PASSWORD),
-        usernameHint: process.env.OPENSHIELD_OPENWRT_USERNAME || undefined,
-      };
-    }
-    if (adapter.kind === 'pihole-v6') {
-      return { hasSecret: Boolean(process.env.OPENSHIELD_PIHOLE_PASSWORD) };
-    }
-    if (adapter.kind === 'adguard-home') {
-      return {
-        hasSecret: Boolean(process.env.OPENSHIELD_ADGUARD_PASSWORD),
-        usernameHint: process.env.OPENSHIELD_ADGUARD_USERNAME || undefined,
-      };
-    }
-    return { hasSecret: false };
+  /** The only way to get a service credential, so that it always matches the service's current URL. */
+  private getCredential(service: IntegrationAdapter | string): Credential {
+    const id = typeof service === 'string' ? service : service.id;
+    const adapter = this.state.integrations.find((i) => i.id === id);
+    // A running operation may hold a service that a restore has replaced.
+    if (!adapter || (typeof service !== 'string' && adapter !== service)) return {};
+    return resolveCredential(adapter.kind, adapter.liveEndpointUrl, this.persistence.getServiceCredential(id));
   }
 
   getState(): WorkspaceState {
     const cloned = structuredClone(this.state);
     cloned.integrations = cloned.integrations.map((adapter) => {
-      const stored = this.persistence.getServiceCredential(adapter.id);
-      const envFallback = this.hasEnvFallback(adapter);
+      const credential = this.getCredential(adapter.id);
       return {
         ...adapter,
-        hasCredential: Boolean(stored?.secret) || envFallback.hasSecret,
-        usernameHint: stored?.username || envFallback.usernameHint || adapter.usernameHint,
+        hasCredential: Boolean(credential.secret),
+        usernameHint: credential.username || adapter.usernameHint,
       };
     });
     cloned.notifications = (cloned.notifications ?? []).map((dest) => {
@@ -291,7 +280,7 @@ export class OpenShieldStore {
       check('OPENSHIELD_OPENWRT_URL', 'URL rpcd/ubus OpenWrt (Fallback)', 'Gateway OpenWrt'),
       check('OPENSHIELD_OPENWRT_USERNAME', 'Usuário RPC OpenWrt (Fallback)', 'Gateway OpenWrt'),
       check('OPENSHIELD_OPENWRT_PASSWORD', 'Senha RPC OpenWrt (Fallback)', 'Gateway OpenWrt'),
-      check('OPENSHIELD_PIHOLE_PASSWORD', 'Token Pi-hole Global (Fallback)', 'Pi-hole DNS'),
+      check('OPENSHIELD_PIHOLE_PASSWORD', 'Senha Pi-hole (Fallback)', 'Pi-hole DNS'),
       check('OPENSHIELD_OLLAMA_URL', 'Endpoint Runtime Ollama (Fallback)', 'IA Local-First'),
       check('GEMINI_API_KEY', 'Chave Gemini (Opcional Nuvem)', 'IA Segunda Opinião'),
     ];
@@ -635,7 +624,7 @@ export class OpenShieldStore {
     this.notify();
 
     const before = exec.gatewayResults ?? [];
-    const getCredential = (id: string) => this.persistence.getServiceCredential(id);
+    const getCredential = (id: string) => this.getCredential(id);
     const after = isDnsBlock(exec)
       ? await Promise.all(before.map((result) => this.removeDnsRule(exec, result)))
       : await rollbackFirewallRuleLive(
@@ -680,7 +669,7 @@ export class OpenShieldStore {
       server,
       exec.targetDomain ?? '',
       result,
-      this.persistence.getServiceCredential(server.id) ?? {},
+      this.getCredential(server),
     );
   }
 
@@ -868,7 +857,7 @@ export class OpenShieldStore {
               actionType: exec.actionType as 'nftables_temp_drop' | 'isolate_iot_segment',
               persistentUci: exec.persistentUci,
             },
-            (id) => this.persistence.getServiceCredential(id),
+            (id) => this.getCredential(id),
           );
       exec.gatewayResults = applied;
       return applied;
@@ -918,7 +907,7 @@ export class OpenShieldStore {
     return addTemporaryDnsBlock(
       server,
       exec.targetDomain ?? '',
-      this.persistence.getServiceCredential(server.id) ?? {},
+      this.getCredential(server),
       () => {
         if (exec.status !== 'applying') throw new Error('O bloqueio terminou antes da gravação da regra.');
         exec.gatewayResults = exec.gatewayResults?.map((r) =>
@@ -1201,6 +1190,27 @@ export class OpenShieldStore {
     return losesAccess ? this.runMaintenance(id, apply) : apply();
   }
 
+  /** Sets a service URL. A saved credential never follows the service to another destination. */
+  private setServiceUrl(adapter: IntegrationAdapter, url: string): boolean {
+    const moved = !isSameDestination(adapter.liveEndpointUrl, url);
+    adapter.liveEndpointUrl = url;
+    if (moved) this.forgetCredential(adapter.id, adapter);
+    return moved;
+  }
+
+  private forgetCredential(credentialId: string, owner: { name: string; usernameHint?: string }): void {
+    owner.usernameHint = undefined;
+    if (!this.persistence.getServiceCredential(credentialId)) return;
+    this.persistence.deleteServiceCredential(credentialId);
+    this.addAudit({
+      eventType: 'credentials.updated',
+      ...this.currentActor(),
+      targetId: credentialId,
+      outcome: 'success',
+      detail: `Credencial salva de "${owner.name}" apagada porque o destino mudou.`,
+    });
+  }
+
   private applyIntegrationConfig(
     adapter: IntegrationAdapter,
     patch: Parameters<OpenShieldStore['updateIntegrationConfig']>[1],
@@ -1209,9 +1219,7 @@ export class OpenShieldStore {
     if (patch.name !== undefined && patch.name.trim()) {
       adapter.name = patch.name.trim();
     }
-    if (patch.liveEndpointUrl !== undefined) {
-      adapter.liveEndpointUrl = patch.liveEndpointUrl.trim();
-    }
+    const moved = patch.liveEndpointUrl !== undefined && this.setServiceUrl(adapter, patch.liveEndpointUrl.trim());
     if (patch.siteId !== undefined && patch.siteId.trim()) {
       adapter.siteId = patch.siteId.trim();
     }
@@ -1234,7 +1242,7 @@ export class OpenShieldStore {
         outcome: 'success',
         detail: `Credenciais removidas do cofre do servidor para "${adapter.name}".`,
       });
-    } else if (patch.username !== undefined || (patch.secret !== undefined && patch.secret !== '')) {
+    } else if (patch.secret || (patch.username !== undefined && !moved)) {
       const existing = this.persistence.getServiceCredential(adapter.id);
       const nextUser = patch.username !== undefined ? patch.username.trim() : (existing?.username ?? '');
       const nextSecret = patch.secret !== undefined && patch.secret !== '' ? patch.secret : (existing?.secret ?? '');
@@ -1303,7 +1311,7 @@ export class OpenShieldStore {
       throw new Error('Configure uma URL HTTP/HTTPS válida na página Configurações antes de ativar API Real.');
     }
     const applyUrl = () => {
-      adapter.liveEndpointUrl = url;
+      this.setServiceUrl(adapter, url);
       if (mode === 'mock') adapter.mode = 'mock';
     };
     if (!isSameDestination(adapter.liveEndpointUrl, url) || (adapter.mode === 'live' && mode === 'mock')) {
@@ -1824,7 +1832,7 @@ export class OpenShieldStore {
       return { result, state: this.getState() };
     }
 
-    const cred = this.persistence.getServiceCredential(adapter.id);
+    const cred = this.getCredential(adapter);
     let ingested = 0;
     let discovered = 0;
     let message = '';
@@ -1855,7 +1863,7 @@ export class OpenShieldStore {
       const rec = await reconcileGatewayFirewallRulesLive(
         adapter,
         siteExecutions,
-        (id) => this.persistence.getServiceCredential(id),
+        (id) => this.getCredential(id),
         Boolean(this.state.context.persistentUciFirewall),
         (id, run) => this.whileApplying(id, run),
       );
@@ -1881,8 +1889,8 @@ export class OpenShieldStore {
           : '';
       message = `OpenWrt/Node real sincronizado: ${owrt.boardInfo.model} (${discovered} dispositivo(s), ${ingested} evento(s)${logSuffix}${recSuffix}).`;
     } else if (adapter.kind === 'opnsense-api') {
-      const key = cred?.username || process.env.OPENSHIELD_OPNSENSE_KEY || '';
-      const secret = cred?.secret || process.env.OPENSHIELD_OPNSENSE_SECRET || '';
+      const key = cred.username;
+      const secret = cred.secret;
       const headers: Record<string, string> = {};
       if (key && secret) {
         headers.Authorization = `Basic ${Buffer.from(`${key}:${secret}`).toString('base64')}`;
@@ -1902,7 +1910,7 @@ export class OpenShieldStore {
       const rec = await reconcileGatewayFirewallRulesLive(
         adapter,
         siteExecutions,
-        (id) => this.persistence.getServiceCredential(id),
+        (id) => this.getCredential(id),
         false,
         (id, run) => this.whileApplying(id, run),
       );
@@ -2999,7 +3007,7 @@ export class OpenShieldStore {
         (a) => a.domain === 'dns' && a.mode === 'live',
       );
       for (const dnsAdapter of liveDnsAdapters) {
-        const cred = this.persistence.getServiceCredential(dnsAdapter.id);
+        const cred = this.getCredential(dnsAdapter);
         const note = await pushDnsRuleLive(
           dnsAdapter.kind,
           dnsAdapter.name,
@@ -3068,7 +3076,7 @@ export class OpenShieldStore {
     const syncNotes: string[] = [];
 
     for (const dnsAdapter of liveDnsAdapters) {
-      const cred = this.persistence.getServiceCredential(dnsAdapter.id);
+      const cred = this.getCredential(dnsAdapter);
       const note = await pushDnsRuleLive(
         dnsAdapter.kind,
         dnsAdapter.name,
@@ -3742,6 +3750,7 @@ export class OpenShieldStore {
     if (!dest) {
       throw new Error(`Destino de notificação "${id}" não encontrado.`);
     }
+    const before = { ...dest };
 
     if (patch.name !== undefined && patch.name.trim()) dest.name = patch.name.trim();
     if (typeof patch.enabled === 'boolean') dest.enabled = patch.enabled;
@@ -3765,10 +3774,12 @@ export class OpenShieldStore {
     if (patch.webhookMethod) dest.webhookMethod = patch.webhookMethod;
     if (patch.webhookFormat) dest.webhookFormat = patch.webhookFormat;
 
+    const moved = !isSameAlertDestination(before, dest);
+    if (moved) this.forgetCredential(`notif:${id}`, dest);
     if (patch.clearSecret) {
       this.persistence.deleteServiceCredential(`notif:${id}`);
       dest.usernameHint = undefined;
-    } else if (patch.username !== undefined || (patch.secret !== undefined && patch.secret !== '')) {
+    } else if (patch.secret || (patch.username !== undefined && !moved)) {
       const existing = this.persistence.getServiceCredential(`notif:${id}`);
       const nextUser = patch.username !== undefined ? patch.username.trim() : (existing?.username ?? '');
       const nextSecret =
@@ -4023,6 +4034,7 @@ export class OpenShieldStore {
       this.state.context.cloudAiOptIn = payload.context.cloudAiOptIn;
     }
 
+    const previous = this.state.integrations;
     this.state.integrations = (payload.integrations ?? []).map((raw) => {
       const sanitized: Record<string, unknown> = { ...raw };
       delete sanitized.secret;
@@ -4033,6 +4045,15 @@ export class OpenShieldStore {
       delete sanitized.usernameHint;
       return sanitized as unknown as IntegrationAdapter;
     });
+    for (const service of [...previous, ...this.state.integrations]) {
+      const before = previous.find((i) => i.id === service.id);
+      const after = this.state.integrations.filter((i) => i.id === service.id);
+      const kept =
+        before !== undefined &&
+        after.length > 0 &&
+        after.every((i) => isSameDestination(before.liveEndpointUrl, String(i.liveEndpointUrl ?? '')));
+      if (!kept) this.forgetCredential(service.id, service);
+    }
 
     this.state.devices = structuredClone(payload.devices ?? []);
     if (Array.isArray(payload.policies) && payload.policies.length > 0) {

@@ -512,8 +512,8 @@ export async function syncOpenWrtReadOnly(
   credentials?: { username?: string; secret?: string },
 ): Promise<OpenWrtSyncResult> {
   let ubusUrl = (endpointUrl || process.env.OPENSHIELD_OPENWRT_URL || '').trim();
-  const username = credentials?.username || process.env.OPENSHIELD_OPENWRT_USERNAME;
-  const password = credentials?.secret || process.env.OPENSHIELD_OPENWRT_PASSWORD;
+  const username = credentials?.username;
+  const password = credentials?.secret;
 
   if (!ubusUrl) {
     throw new Error('URL do gateway OpenWrt / Node não configurada.');
@@ -526,10 +526,16 @@ export async function syncOpenWrtReadOnly(
 
   if (isNodeEndpoint) {
     const baseNode = ubusUrl.replace(/\/api\/v1.*$/, '').replace(/\/+$/, '');
+    const headers: Record<string, string> = password ? { 'X-OpenShield-Ingest-Token': password } : {};
     const eventsRes = await boundedFetchJson<{ events?: OpenShieldEventV1[] }>(
       `${baseNode}/api/v1/events?limit=25`,
-      { timeoutMs: 5000 },
+      { headers, timeoutMs: 5000 },
     );
+    if (eventsRes.status === 401 || eventsRes.status === 503) {
+      throw new Error(
+        `OpenShield Node recusou o acesso (HTTP ${eventsRes.status}). Defina o mesmo OPENSHIELD_INGEST_TOKEN nos dois serviços, e OPENSHIELD_NODE_URL com o endereço do Node.`,
+      );
+    }
     if (!eventsRes.ok) {
       throw new Error(`OpenShield Node respondeu HTTP ${eventsRes.status} ao buscar eventos.`);
     }
@@ -549,7 +555,7 @@ export async function syncOpenWrtReadOnly(
     try {
       const devRes = await boundedFetchJson<{ devices?: Partial<DiscoveredDeviceHint>[] }>(
         `${baseNode}/api/v1/devices`,
-        { timeoutMs: 3000 },
+        { headers, timeoutMs: 3000 },
       );
       if (devRes.ok && Array.isArray(devRes.data.devices)) {
         for (const dev of devRes.data.devices.slice(0, 60)) {

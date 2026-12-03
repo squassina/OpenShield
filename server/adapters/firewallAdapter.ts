@@ -233,8 +233,8 @@ async function listOpenWrtRulesetStdout(
   credentials: { username?: string; secret?: string },
 ): Promise<string> {
   const ubusUrl = resolveOpenWrtUbusUrl(adapter.liveEndpointUrl);
-  const username = credentials.username || process.env.OPENSHIELD_OPENWRT_USERNAME || '';
-  const password = credentials.secret || process.env.OPENSHIELD_OPENWRT_PASSWORD || '';
+  const username = credentials.username || '';
+  const password = credentials.secret || '';
   if (!username || !password) {
     throw new Error(`Credenciais ubus ausentes para ${adapter.name}.`);
   }
@@ -293,8 +293,8 @@ async function applyOpenWrtRule(
   if (!target.targetIp) throw new Error('Bloqueio sem IP alvo.');
 
   const ubusUrl = resolveOpenWrtUbusUrl(adapter.liveEndpointUrl);
-  const username = credentials.username || process.env.OPENSHIELD_OPENWRT_USERNAME || '';
-  const password = credentials.secret || process.env.OPENSHIELD_OPENWRT_PASSWORD || '';
+  const username = credentials.username || '';
+  const password = credentials.secret || '';
   if (!username || !password) {
     throw new Error(
       `Credenciais ubus ausentes para ${adapter.name}. Configure usuário e senha em Configurações.`,
@@ -367,8 +367,8 @@ async function rollbackOpenWrtRule(
   persistentUci?: boolean,
 ): Promise<FirewallEnforcementResult> {
   const ubusUrl = resolveOpenWrtUbusUrl(adapter.liveEndpointUrl);
-  const username = credentials.username || process.env.OPENSHIELD_OPENWRT_USERNAME || '';
-  const password = credentials.secret || process.env.OPENSHIELD_OPENWRT_PASSWORD || '';
+  const username = credentials.username || '';
+  const password = credentials.secret || '';
   if (!username || !password) {
     throw new Error(`Credenciais ubus ausentes para rollback em ${adapter.name}.`);
   }
@@ -411,8 +411,8 @@ async function rollbackOpenWrtRule(
 }
 
 function buildOpnsenseAuthHeader(credentials: { username?: string; secret?: string }): Record<string, string> {
-  const key = credentials.username || process.env.OPENSHIELD_OPNSENSE_KEY || '';
-  const secret = credentials.secret || process.env.OPENSHIELD_OPNSENSE_SECRET || '';
+  const key = credentials.username || '';
+  const secret = credentials.secret || '';
   if (!key || !secret) {
     throw new Error('API Key/Secret do OPNsense não configurados para aplicação de firewall.');
   }
