@@ -220,6 +220,76 @@ for (const token of ['', TOKEN]) {
   });
 }
 
+describe('event batch results', () => {
+  let server: TestServer;
+  beforeAll(async () => {
+    server = await startTestServer();
+    await registerSource(server);
+  });
+  afterAll(() => server?.stop());
+
+  const post = (body: unknown) => send(server, 'POST', '/api/v1/ingest/events', body);
+  const good = (eventId: string) => ({ ...event, eventId });
+  const invalid = (eventId: string) => ({ ...event, eventId, summary: undefined });
+  const unknown = (eventId: string) => ({ ...event, eventId, sourceIntegrationId: 'nobody' });
+
+  it('gives each event its own result, in order', async () => {
+    const res = await post({
+      events: [invalid('m-1'), good('m-2'), unknown('m-3'), good('m-2'), null, { ...event, eventId: 7 }],
+    });
+    expect(res.status).toBe(201);
+    expect(res.json.count).toBe(6);
+    expect(res.json.statuses).toEqual([
+      { eventId: 'm-1', status: 'rejected', correlatedIncidentId: null, error: expect.stringMatching(/^summary: /) },
+      { eventId: 'm-2', status: 'accepted', correlatedIncidentId: null },
+      { eventId: 'm-3', status: 'rejected', correlatedIncidentId: null, error: expect.stringMatching(/^sourceIntegrationId: /) },
+      { eventId: 'm-2', status: 'duplicate', correlatedIncidentId: null },
+      { eventId: null, status: 'rejected', correlatedIncidentId: null, error: expect.any(String) },
+      { eventId: null, status: 'rejected', correlatedIncidentId: null, error: expect.stringMatching(/^eventId: /) },
+    ]);
+  });
+
+  it('uses the documented HTTP status', async () => {
+    const status = async (...events: unknown[]) => (await post({ events })).status;
+    expect(await status(good('s-1'), invalid('s-2'))).toBe(201);
+    expect(await status(good('s-1'))).toBe(202);
+    expect(await status(good('s-1'), invalid('s-2'))).toBe(202);
+    expect(await status(unknown('s-3'), unknown('s-4'))).toBe(403);
+    expect(await status(unknown('s-3'), invalid('s-2'))).toBe(400);
+    expect(await status(invalid('s-2'))).toBe(400);
+    expect(await status()).toBe(202);
+    // A single event without the list, and replies to something else.
+    expect((await post(good('s-5'))).status).toBe(201);
+    expect((await post([good('s-6')])).status).toBe(400);
+    expect((await post({ events: 'text' })).status).toBe(400);
+  });
+
+  it('accepts a corrected event with the same ID and audits unknown sources', async () => {
+    expect((await post(invalid('c-1'))).status).toBe(400);
+    expect((await post(good('c-1'))).json.statuses[0].status).toBe('accepted');
+
+    const state = await send(server, 'GET', '/api/v1/state');
+    expect(state.json.events.map((e: { eventId: string }) => e.eventId)).toContain('c-1');
+    expect(state.json.auditLog.some((a: any) => a.role === 'untrusted-source' && a.targetId === 'nobody')).toBe(true);
+  });
+
+  it('returns buffered while the node is simulated as offline', async () => {
+    await send(server, 'POST', '/api/v1/simulator/node-outage', { nodeAvailable: false });
+    const res = await post({ events: [good('b-1'), invalid('b-2')] });
+    await send(server, 'POST', '/api/v1/simulator/node-outage', { nodeAvailable: true });
+    expect(res.status).toBe(202);
+    expect(res.json.statuses.map((s: any) => s.status)).toEqual(['buffered', 'rejected']);
+  });
+
+  it('still returns the workspace for sample events', async () => {
+    const res = await send(server, 'POST', '/api/v1/simulator/ingest-event', good('sample-1'));
+    expect(res.status).toBe(201);
+    expect(res.json).toMatchObject({ status: 'accepted', event: { eventId: 'sample-1' }, correlatedIncidentId: null });
+    expect(res.json.state.events[0].eventId).toBe('sample-1');
+    expect((await send(server, 'POST', '/api/v1/simulator/ingest-event', unknown('sample-2'))).status).toBe(403);
+  });
+});
+
 describe('initial setup', () => {
   const setup = (server: TestServer, username: string) =>
     send(server, 'POST', '/api/v1/auth/setup', { username, password: PASSWORD });

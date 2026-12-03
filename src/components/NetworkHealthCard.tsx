@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  CircleHelp,
   Gauge,
   RefreshCw,
   ShieldAlert,
@@ -126,6 +127,13 @@ export function NetworkHealthCard({
         Icon: AlertTriangle,
       };
     }
+    if (status === 'unchecked') {
+      return {
+        label: t('common.unchecked'),
+        textClass: 'text-slate-600 dark:text-slate-400',
+        Icon: CircleHelp,
+      };
+    }
     return {
       label: t('common.offline'),
       textClass: 'text-red-700 dark:text-red-400',
@@ -137,6 +145,7 @@ export function NetworkHealthCard({
   const offlineEndpoints = securityEndpoints.filter(
     (i) => i.status === 'unavailable' || i.status === 'stale',
   );
+  const uncheckedCount = securityEndpoints.filter((i) => i.status === 'unchecked').length;
   const onlineEndpoints = securityEndpoints.filter((i) => i.status === 'connected');
   const measuredEndpoints = onlineEndpoints.filter(
     (i) => typeof i.lastLatencyMs === 'number' && Number.isFinite(i.lastLatencyMs),
@@ -458,7 +467,9 @@ export function NetworkHealthCard({
                   {t('networkHealth.monitoredEndpointsTitle')}
                 </span>
                 <span className="text-slate-600 dark:text-slate-400 tabular-nums">
-                  {offlineEndpoints.length === 0 ? (
+                  {offlineEndpoints.length === 0 && uncheckedCount > 0 ? (
+                    <span>{t('networkHealth.countUnchecked', { count: uncheckedCount })}</span>
+                  ) : offlineEndpoints.length === 0 ? (
                     <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{t('networkHealth.allOperational')}</span>
@@ -514,7 +525,7 @@ export function NetworkHealthCard({
                             : '-- ms'}
                         </span>
                         <span
-                          className={`inline-flex items-center gap-1.5 font-medium w-24 justify-end ${statusMeta.textClass}`}
+                          className={`inline-flex items-center gap-1.5 font-medium w-28 justify-end whitespace-nowrap ${statusMeta.textClass}`}
                         >
                           <StatusIcon className="w-3.5 h-3.5 shrink-0" />
                           <span>{statusMeta.label}</span>

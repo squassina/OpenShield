@@ -19,6 +19,7 @@ export interface StoredCredential {
 export class SqlitePersistence {
   private db: DatabaseSync;
   private dbFilePath: string;
+  private inTransaction = false;
 
   constructor(dbFilePath?: string) {
     const resolvedPath =
@@ -102,6 +103,27 @@ export class SqlitePersistence {
       fs.chmodSync(resolvedPath, 0o600);
     } catch {
       // Ignore on virtual filesystems
+    }
+  }
+
+  /** Commits all changes of `work`, or none. `work` must not wait. A nested call joins the open transaction. */
+  transaction<T>(work: () => T): T {
+    if (this.inTransaction) return work();
+    this.db.exec('BEGIN IMMEDIATE');
+    this.inTransaction = true;
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // SQLite has already rolled back, for example when the disk is full.
+      }
+      throw err;
+    } finally {
+      this.inTransaction = false;
     }
   }
 

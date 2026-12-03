@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  CircleHelp,
   Cpu,
   Laptop,
   Network,
@@ -21,7 +22,7 @@ interface OverviewTopologyMapProps {
   onNavigate: (tab: NavTab) => void;
 }
 
-type NodeStatusKind = 'online' | 'degraded' | 'offline';
+type NodeStatusKind = 'online' | 'degraded' | 'offline' | 'unchecked';
 
 interface SelectedNodeInfo {
   id: string;
@@ -60,6 +61,13 @@ const DARK_STATUS_STYLE: Record<
     edge: '#ef4444',
     dot: '#ef4444',
   },
+  unchecked: {
+    stroke: '#64748b',
+    fill: '#0f172a',
+    text: '#94a3b8',
+    edge: '#64748b',
+    dot: '#64748b',
+  },
 };
 
 const LIGHT_STATUS_STYLE: Record<
@@ -86,6 +94,13 @@ const LIGHT_STATUS_STYLE: Record<
     text: '#b91c1c',
     edge: '#dc2626',
     dot: '#dc2626',
+  },
+  unchecked: {
+    stroke: '#64748b',
+    fill: '#ffffff',
+    text: '#475569',
+    edge: '#64748b',
+    dot: '#64748b',
   },
 };
 
@@ -148,6 +163,9 @@ export function OverviewTopologyMap({ state, onNavigate }: OverviewTopologyMapPr
     }
     if (adapter.status === 'stale') {
       return { status: 'degraded', label: t('topologyMap.adapterStale') };
+    }
+    if (adapter.status === 'unchecked') {
+      return { status: 'unchecked', label: t('common.unchecked') };
     }
     return { status: 'offline', label: t('topologyMap.adapterOffline') };
   };
@@ -216,9 +234,7 @@ export function OverviewTopologyMap({ state, onNavigate }: OverviewTopologyMapPr
   const gwToNodeStatus: NodeStatusKind =
     !state.context.nodeAvailable || gatewayStatus.status === 'degraded'
       ? 'degraded'
-      : gatewayStatus.status === 'offline'
-        ? 'offline'
-        : 'online';
+      : gatewayStatus.status;
 
   // Compute balanced SVG vertical canvas
   const maxSideRows = Math.max(scopedClients.length, otherServices.length, 2);
@@ -383,6 +399,10 @@ export function OverviewTopologyMap({ state, onNavigate }: OverviewTopologyMapPr
           <span className="inline-flex items-center gap-1.5">
             <ShieldAlert className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
             <span>{t('topologyMap.legendOffline')}</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <CircleHelp className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+            <span>{t('common.unchecked')}</span>
           </span>
         </div>
       </div>

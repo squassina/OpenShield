@@ -113,7 +113,7 @@ export const api = {
   ingestLanEvents: (events: Partial<OpenShieldEventV1>[]) =>
     requestJson<{
       count: number;
-      statuses: { eventId: string; status: string; correlatedIncidentId: string | null }[];
+      statuses: { eventId: string | null; status: string; correlatedIncidentId: string | null; error?: string }[];
     }>('/api/v1/ingest/events', {
       method: 'POST',
       body: JSON.stringify({ events }),

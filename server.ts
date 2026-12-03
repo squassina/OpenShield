@@ -363,29 +363,26 @@ app.post('/api/v1/simulator/node-outage', (req, res) => {
 // Real LAN ingestion endpoint (supports single event or batch array)
 app.post('/api/v1/ingest/events', (req, res) => {
   try {
-    const body = req.body as
-      | OpenShieldEventV1
-      | { events: OpenShieldEventV1[] };
-    const items = 'events' in body && Array.isArray(body.events) ? body.events : [body as OpenShieldEventV1];
+    const events: unknown = req.body?.events;
+    const items: unknown[] = Array.isArray(events) ? events : [req.body];
 
-    const results = items.map((ev) =>
-      store.ingestEvent({
-        ...ev,
-        dataSource: ev.dataSource ?? 'live',
-      }),
-    );
-
-    const anyAccepted = results.some((r) => r.status === 'accepted');
-    res.status(anyAccepted ? 201 : 202).json({
+    const results = store.ingestEvents(items);
+    const allRejected = results.length > 0 && results.every((r) => r.status === 'rejected');
+    const status = results.some((r) => r.status === 'accepted')
+      ? 201
+      : !allRejected
+        ? 202
+        : results.every((r) => r.unknownSource)
+          ? 403
+          : 400;
+    res.status(status).json({
       count: results.length,
-      statuses: results.map((r) => ({
-        eventId: r.event.eventId,
-        status: r.status,
-        correlatedIncidentId: r.correlatedIncidentId,
-      })),
+      statuses: results.map(({ unknownSource: _, ...result }) => result),
     });
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Falha na ingestão de evento.' });
+    // Nothing was stored, so the sender can repeat the batch.
+    console.error('Event batch failed:', err);
+    res.status(500).json({ error: 'Falha ao salvar os eventos. Envie o lote novamente.' });
   }
 });
 
@@ -403,7 +400,7 @@ app.post('/api/v1/simulator/ingest-event', (req, res) => {
     };
     const result = store.ingestEvent(body);
     const httpCode = result.status === 'accepted' ? 201 : 202;
-    res.status(httpCode).json(result);
+    res.status(httpCode).json({ ...result, state: store.getState() });
   } catch (err) {
     res.status(403).json({ error: err instanceof Error ? err.message : 'Proveniência rejeitada.' });
   }

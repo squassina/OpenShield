@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Ban,
   CheckCircle2,
+  CircleHelp,
   Clock,
   EyeOff,
   KeyRound,
@@ -944,13 +945,17 @@ export function IntegrationsView({
                             ? 'text-emerald-700 dark:text-emerald-400 font-medium'
                             : adapter.status === 'stale'
                               ? 'text-amber-700 dark:text-amber-400 font-medium'
-                              : 'text-red-700 dark:text-red-400 font-medium'
+                              : adapter.status === 'unchecked'
+                                ? 'text-slate-700 dark:text-slate-300 font-medium'
+                                : 'text-red-700 dark:text-red-400 font-medium'
                         }
                       >
                         {adapter.status === 'connected'
                           ? t('integrations.statusConnected')
                           : adapter.status === 'stale'
                             ? t('integrations.statusStale')
+                            : adapter.status === 'unchecked'
+                              ? t('common.unchecked')
                             : t('integrations.statusUnavailable')}
                       </span>
                       <span aria-hidden="true">·</span>
@@ -1086,6 +1091,8 @@ export function IntegrationsView({
                       <div className="flex items-start gap-1.5 text-xs text-slate-600 dark:text-slate-400">
                         {adapter.status === 'unavailable' ? (
                           <AlertCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                        ) : adapter.status === 'unchecked' ? (
+                          <CircleHelp className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-0.5" />
                         ) : (
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-500 shrink-0 mt-0.5" />
                         )}

@@ -70,6 +70,7 @@ import {
 } from './adapters/secondaryAdapters.ts';
 import { correlateEventIntoIncidents } from './correlator.ts';
 import { OpenShieldError } from './errors.ts';
+import { checkEvent, repairEvent } from './eventInput.ts';
 import { buildSanitizedContext, runSanitizedCloudInvestigation } from './geminiSanitizer.ts';
 import { deliverNotification, type AlertDispatchPayload } from './notifier.ts';
 import { isSameAlertDestination, isSameDestination, resolveCredential, type Credential } from './credentials.ts';
@@ -90,6 +91,16 @@ const DEFAULT_PERIODIC_SYNC: PeriodicSyncConfig = {
   enabled: false,
   intervalSeconds: 60,
 };
+
+type PendingAlert = { payload: AlertDispatchPayload; triggers: NotificationTriggerEvent[] };
+
+export interface EventResult {
+  eventId: string | null;
+  status: 'accepted' | 'duplicate' | 'buffered' | 'rejected';
+  correlatedIncidentId: string | null;
+  error?: string;
+  unknownSource?: boolean;
+}
 
 const REMOVAL_RETRY_MS = 30_000;
 
@@ -126,6 +137,8 @@ export class OpenShieldStore {
   private reservedTargets = new Set<string>();
   private maintenanceActive = false;
   private maintenanceRuns = 0;
+  /** Messages of the open batch, or `null` outside a batch. */
+  private batchAlerts: PendingAlert[] | null = null;
   private authContextStorage = new AsyncLocalStorage<{ username: string; role: SimulatedRole }>();
 
   constructor(persistence?: SqlitePersistence) {
@@ -234,9 +247,72 @@ export class OpenShieldStore {
 
   private notify(): void {
     this.persistence.saveSnapshot(this.state);
+    this.updateScreen();
+  }
+
+  private updateScreen(): void {
     for (const listener of this.listeners) {
       listener();
     }
+  }
+
+  /**
+   * Saves everything that `work` changes, or nothing, and sends its messages after the commit.
+   * `work` must not wait or change a block, because blocks are saved before any external call.
+   */
+  private runBatch<T>(work: () => T, options?: { skipScreen?: boolean }): T {
+    if (this.batchAlerts) return work();
+    const metrics = { ...this.state.metrics };
+    const services = this.state.integrations.map((service) => ({
+      service,
+      syncPosition: service.syncPosition,
+      outboxQueueCount: service.outboxQueueCount,
+    }));
+    const alerts: PendingAlert[] = [];
+    this.batchAlerts = alerts;
+    let result: T;
+    try {
+      result = this.persistence.transaction(() => {
+        const out = work();
+        this.persistence.saveSnapshot(this.state);
+        return out;
+      });
+    } catch (err) {
+      this.state.metrics = metrics;
+      for (const { service, ...before } of services) Object.assign(service, before);
+      this.restoreMonitoringLists();
+      throw err;
+    } finally {
+      this.batchAlerts = null;
+    }
+    if (!options?.skipScreen) this.updateScreen();
+    if (alerts.length > 0) void this.sendAlerts(alerts);
+    return result;
+  }
+
+  /** Reads the lists that events change from the database. Blocks stay, because a running operation uses them. */
+  private restoreMonitoringLists(): void {
+    const saved = this.persistence.loadSnapshot();
+    if (!saved) return;
+    // Keeps the objects, because a running block may hold an incident or an access attempt.
+    const restore = <T extends { id: string }>(current: T[], before: T[]): T[] => {
+      const byId = new Map(current.map((item) => [item.id, item]));
+      return before.map((item) => {
+        const object = byId.get(item.id);
+        if (!object) return item;
+        for (const key of Object.keys(object) as Array<keyof T>) delete object[key];
+        return Object.assign(object, item);
+      });
+    };
+    this.state.events = saved.events;
+    this.state.incidents = restore(this.state.incidents, saved.incidents);
+    this.state.devices = restore(this.state.devices, saved.devices);
+    this.state.dnsInsights = restore(this.state.dnsInsights, saved.dnsInsights);
+    this.state.routerAccessAttempts = restore(
+      this.state.routerAccessAttempts ?? [],
+      saved.routerAccessAttempts ?? [],
+    );
+    this.state.auditLog = this.persistence.loadRecentAudit(250);
   }
 
   /** The only way to get a service credential, so that it always matches the service's current URL. */
@@ -1808,7 +1884,7 @@ export class OpenShieldStore {
         this.upsertDnsInsights(simInsights);
       }
 
-      this.ingestEvent(simEvent, { skipNotify: true });
+      this.storeServiceEvents([simEvent]);
       adapter.lastSyncedAt = nowIso;
       adapter.lastHeartbeatAt = nowIso;
       adapter.status = this.state.context.nodeAvailable ? 'connected' : 'stale';
@@ -1844,10 +1920,7 @@ export class OpenShieldStore {
       });
       adapter.boardInfo = owrt.boardInfo;
       discovered = this.upsertDiscoveredDevices(owrt.discoveredDevices, adapter.siteId);
-      for (const ev of owrt.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(owrt.events);
       const routerHits = this.upsertRouterAccessEntries(
         owrt.routerAccessEntries,
         adapter.id,
@@ -1939,17 +2012,13 @@ export class OpenShieldStore {
             ? (res.data as Record<string, unknown>)
             : { status: 'ok' },
       };
-      this.ingestEvent(ev, { skipNotify: true });
-      ingested = 1;
+      ingested = this.storeServiceEvents([ev]);
       message = ev.summary;
     } else if (adapter.kind === 'pihole-v6') {
       const pihole = await syncPiholeLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
         secret: cred?.secret,
       });
-      for (const ev of pihole.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(pihole.events);
       this.upsertDnsInsights(pihole.insights, pihole.clientStats);
       message = pihole.summaryNote;
     } else if (adapter.kind === 'adguard-home') {
@@ -1957,20 +2026,14 @@ export class OpenShieldStore {
         username: cred?.username,
         secret: cred?.secret,
       });
-      for (const ev of adguard.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(adguard.events);
       this.upsertDnsInsights(adguard.insights, adguard.clientStats);
       message = adguard.summaryNote;
     } else if (adapter.kind === 'technitium-dns') {
       const tech = await syncTechnitiumLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
         secret: cred?.secret,
       });
-      for (const ev of tech.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(tech.events);
       this.upsertDnsInsights(tech.insights, tech.clientStats);
       message = tech.summaryNote;
     } else if (adapter.kind === 'crowdsec-lapi') {
@@ -1978,10 +2041,7 @@ export class OpenShieldStore {
         username: cred?.username,
         secret: cred?.secret,
       });
-      for (const ev of cs.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(cs.events);
       message = cs.summaryNote;
     } else if (adapter.kind === 'wireguard-vpn') {
       const wg = await syncWireGuardLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
@@ -1989,40 +2049,28 @@ export class OpenShieldStore {
         secret: cred?.secret,
       });
       discovered = this.upsertDiscoveredDevices(wg.discoveredDevices, adapter.siteId);
-      for (const ev of wg.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(wg.events);
       message = wg.summaryNote;
     } else if (adapter.kind === 'uptime-kuma') {
       const uk = await syncUptimeKumaLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
         username: cred?.username,
         secret: cred?.secret,
       });
-      for (const ev of uk.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(uk.events);
       message = uk.summaryNote;
     } else if (adapter.kind === 'suricata-eve') {
       const sur = await syncSuricataLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
         username: cred?.username,
         secret: cred?.secret,
       });
-      for (const ev of sur.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(sur.events);
       message = sur.summaryNote;
     } else if (adapter.kind === 'wazuh-api') {
       const waz = await syncWazuhLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
         username: cred?.username,
         secret: cred?.secret,
       });
-      for (const ev of waz.events) {
-        const res = this.ingestEvent(ev, { skipNotify: true });
-        if (res.status === 'accepted') ingested += 1;
-      }
+      ingested = this.storeServiceEvents(waz.events);
       message = waz.summaryNote;
     } else {
       const headers: Record<string, string> = {};
@@ -2067,8 +2115,7 @@ export class OpenShieldStore {
             ? (res.data as Record<string, unknown>)
             : { itemCount: Array.isArray(res.data) ? res.data.length : 1 },
       };
-      this.ingestEvent(ev, { skipNotify: true });
-      ingested = 1;
+      ingested = this.storeServiceEvents([ev]);
       message = summaryText;
     }
 
@@ -2513,82 +2560,108 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  ingestEvent(
-    input: {
-      eventId?: string;
-      schemaVersion?: string;
-      occurredAt?: string;
-      sourceIntegrationId: string;
-      eventType: OpenShieldEventV1['eventType'];
-      severity: OpenShieldEventV1['severity'];
-      summary: string;
-      deviceId?: string;
-      dataSource?: 'mock' | 'live';
-      payload?: Record<string, unknown>;
-      simulateDuplicateId?: string;
-    },
-    options?: { skipNotify?: boolean },
-  ): {
-    status: 'accepted' | 'duplicate' | 'buffered';
-    event: OpenShieldEventV1;
-    correlatedIncidentId: string | null;
-    state: WorkspaceState;
-  } {
+  /** Stores events from untrusted senders as one batch. Each event gets its own result, in order. */
+  ingestEvents(inputs: unknown[]): EventResult[] {
+    if (inputs.length === 0) return [];
+    return this.runBatch(() =>
+      inputs.map((input) => {
+        const checked = checkEvent(input, 'live');
+        return 'event' in checked
+          ? this.processEvent(checked.event)
+          : { eventId: checked.eventId, status: 'rejected', correlatedIncidentId: null, error: checked.error };
+      }),
+    );
+  }
+
+  /** Stores events that OpenShield read from a service as one batch, and returns how many are new. */
+  private storeServiceEvents(events: OpenShieldEventV1[]): number {
+    const results = this.runBatch(() => events.map((event) => this.processEvent(repairEvent(event))), {
+      skipScreen: true,
+    });
+    const rejected = results.find((r) => r.status === 'rejected');
+    if (rejected) throw new Error(rejected.error);
+    return results.filter((r) => r.status === 'accepted').length;
+  }
+
+  /** Stores one sample event. */
+  ingestEvent(input: {
+    eventId?: string;
+    schemaVersion?: string;
+    occurredAt?: string;
+    sourceIntegrationId: string;
+    eventType: OpenShieldEventV1['eventType'];
+    severity: OpenShieldEventV1['severity'];
+    summary: string;
+    deviceId?: string;
+    dataSource?: 'mock' | 'live';
+    payload?: Record<string, unknown>;
+    simulateDuplicateId?: string;
+  }): EventResult & { event: OpenShieldEventV1 } {
     if (input.schemaVersion && input.schemaVersion !== 'openshield.event.v1') {
       throw new Error(
         `Versão de schema não suportada (${input.schemaVersion}). Esperado: openshield.event.v1.`,
       );
     }
-
     const source = this.state.integrations.find((i) => i.id === input.sourceIntegrationId);
-    if (!source) {
-      this.state.metrics.authorizationDeniedTotal += 1;
-      this.addAudit({
-        eventType: 'authorization.denied',
-        actor: input.sourceIntegrationId,
-        role: 'untrusted-source',
-        targetId: input.sourceIntegrationId,
-        outcome: 'denied',
-        detail: `Proveniência rejeitada: sourceIntegrationId "${input.sourceIntegrationId}" não está registrado no Node.`,
-      });
-      this.notify();
-      throw new Error(
-        `Proveniência rejeitada (HTTP 403): fonte "${input.sourceIntegrationId}" não possui integração registrada.`,
-      );
-    }
-
-    const eventId =
-      input.simulateDuplicateId || input.eventId || `ev-${crypto.randomUUID().slice(0, 8)}`;
     const event: OpenShieldEventV1 = {
-      eventId,
+      eventId: input.simulateDuplicateId || input.eventId || `ev-${crypto.randomUUID().slice(0, 8)}`,
       schemaVersion: 'openshield.event.v1',
       occurredAt: input.occurredAt || new Date().toISOString(),
       sourceIntegrationId: input.sourceIntegrationId,
       eventType: input.eventType,
       severity: input.severity,
       deviceId: input.deviceId,
-      dataSource: input.dataSource ?? (source.mode === 'live' ? 'live' : 'mock'),
+      dataSource: input.dataSource ?? (source?.mode === 'live' ? 'live' : 'mock'),
       summary: input.summary,
       payload: input.payload ?? {},
     };
+    const result = this.runBatch(() => this.processEvent(event));
+    if (result.status === 'rejected') throw new Error(result.error);
+    return { ...result, event };
+  }
+
+  /** Call only inside a batch. */
+  private processEvent(event: OpenShieldEventV1): EventResult {
+    const { eventId } = event;
+    const source = this.state.integrations.find((i) => i.id === event.sourceIntegrationId);
+    if (!source) {
+      this.state.metrics.authorizationDeniedTotal += 1;
+      this.addAudit({
+        eventType: 'authorization.denied',
+        actor: event.sourceIntegrationId,
+        role: 'untrusted-source',
+        targetId: event.sourceIntegrationId,
+        outcome: 'denied',
+        detail: `Proveniência rejeitada: sourceIntegrationId "${event.sourceIntegrationId}" não está registrado no Node.`,
+      });
+      return {
+        eventId,
+        status: 'rejected',
+        correlatedIncidentId: null,
+        error: `sourceIntegrationId: a fonte "${event.sourceIntegrationId}" não possui integração registrada.`,
+        unknownSource: true,
+      };
+    }
 
     if (!this.state.context.nodeAvailable) {
       const currentOutbox = this.persistence.outboxCount();
       if (currentOutbox >= 10000) {
-        throw new Error(
-          'Outbox local do conector atingiu o limite seguro de 10.000 eventos pendentes.',
-        );
+        return {
+          eventId,
+          status: 'rejected',
+          correlatedIncidentId: null,
+          error: 'Outbox local do conector atingiu o limite seguro de 10.000 eventos pendentes.',
+        };
       }
       this.persistence.enqueueOutbox(event);
       const nextOutbox = this.persistence.outboxCount();
       source.outboxQueueCount = nextOutbox;
       this.state.metrics.outboxPendingTotal = nextOutbox;
-      this.notify();
-      return { status: 'buffered', event, correlatedIncidentId: null, state: this.getState() };
+      return { eventId, status: 'buffered', correlatedIncidentId: null };
     }
 
     if (this.persistence.hasEventId(eventId)) {
-      return { status: 'duplicate', event, correlatedIncidentId: null, state: this.getState() };
+      return { eventId, status: 'duplicate', correlatedIncidentId: null };
     }
 
     this.persistence.persistEvent(event);
@@ -2704,14 +2777,10 @@ export class OpenShieldStore {
       );
     }
 
-    if (!options?.skipNotify) {
-      this.notify();
-    }
     return {
+      eventId,
       status: 'accepted',
-      event,
       correlatedIncidentId: correlation.updatedIncident?.id ?? null,
-      state: this.getState(),
     };
   }
 
@@ -2727,7 +2796,7 @@ export class OpenShieldStore {
       message?: string;
       occurredAt?: string;
     }>;
-  }): { acceptedEntries: number; eventsIngested: number; state: WorkspaceState } {
+  }): { acceptedEntries: number; eventsIngested: number } {
     const source = this.state.integrations.find((i) => i.id === input.sourceIntegrationId);
     if (!source) {
       this.state.metrics.authorizationDeniedTotal += 1;
@@ -2808,41 +2877,36 @@ export class OpenShieldStore {
       }
     }
 
-    let eventsIngested = 0;
-    for (const ev of generatedEvents) {
-      const res = this.ingestEvent(ev, { skipNotify: true });
-      if (res.status === 'accepted') {
-        eventsIngested += 1;
-      }
-    }
+    return this.runBatch(() => {
+      const eventsIngested = generatedEvents.filter((ev) => this.processEvent(ev).status === 'accepted').length;
 
-    const acceptedEntries = this.upsertRouterAccessEntries(
-      parsedEntries,
-      source.id,
-      source.siteId,
-      { additive: true },
-    );
-
-    const highSeverityEntry = parsedEntries.find(
-      (e) => e.severity === 'critical' || e.severity === 'high',
-    );
-    if (highSeverityEntry) {
-      void this.dispatchAlertToDestinations(
-        {
-          trigger: 'critical_incident',
-          severity: highSeverityEntry.severity,
-          title: `Tentativa de acesso ao roteador (${highSeverityEntry.service.toUpperCase()})`,
-          summary: `${highSeverityEntry.attemptsCount} tentativa(s) detectada(s) a partir de ${highSeverityEntry.srcIp}.`,
-          source: source.name,
-          occurredAt: nowIso,
-          siteId: source.siteId,
-        },
-        ['critical_incident', 'ai_anomaly'],
+      const acceptedEntries = this.upsertRouterAccessEntries(
+        parsedEntries,
+        source.id,
+        source.siteId,
+        { additive: true },
       );
-    }
 
-    this.notify();
-    return { acceptedEntries, eventsIngested, state: this.getState() };
+      const highSeverityEntry = parsedEntries.find(
+        (e) => e.severity === 'critical' || e.severity === 'high',
+      );
+      if (highSeverityEntry) {
+        void this.dispatchAlertToDestinations(
+          {
+            trigger: 'critical_incident',
+            severity: highSeverityEntry.severity,
+            title: `Tentativa de acesso ao roteador (${highSeverityEntry.service.toUpperCase()})`,
+            summary: `${highSeverityEntry.attemptsCount} tentativa(s) detectada(s) a partir de ${highSeverityEntry.srcIp}.`,
+            source: source.name,
+            occurredAt: nowIso,
+            siteId: source.siteId,
+          },
+          ['critical_incident', 'ai_anomaly'],
+        );
+      }
+
+      return { acceptedEntries, eventsIngested };
+    });
   }
 
   async blockRouterAccessAttempt(
@@ -3588,15 +3652,30 @@ export class OpenShieldStore {
 
   private async dispatchAlertToDestinations(
     payload: AlertDispatchPayload,
-    matchTriggers: NotificationTriggerEvent[],
+    triggers: NotificationTriggerEvent[],
   ): Promise<void> {
+    if (this.batchAlerts) this.batchAlerts.push({ payload, triggers });
+    else await this.sendAlerts([{ payload, triggers }]);
+  }
+
+  /** Saves the results of all messages together. */
+  private async sendAlerts(alerts: PendingAlert[]): Promise<void> {
+    const sent = await Promise.all(alerts.map((alert) => this.sendAlert(alert.payload, alert.triggers)));
+    if (sent.includes(true)) this.notify();
+  }
+
+  /** Returns whether a destination was contacted. */
+  private async sendAlert(
+    payload: AlertDispatchPayload,
+    matchTriggers: NotificationTriggerEvent[],
+  ): Promise<boolean> {
     const targets = (this.state.notifications ?? []).filter(
       (dest) =>
         dest.enabled &&
         dest.triggers.some((t) => matchTriggers.includes(t)) &&
         this.meetsSeverityThreshold(payload.severity, dest.minSeverity),
     );
-    if (targets.length === 0) return;
+    if (targets.length === 0) return false;
 
     this.state.notificationHistory ??= [];
     for (const dest of targets) {
@@ -3636,7 +3715,7 @@ export class OpenShieldStore {
         detail: `Alerta "${payload.title}" -> ${dest.name} (${dest.type}): ${outcome.message}`,
       });
     }
-    this.notify();
+    return true;
   }
 
   addNotificationDestination(input: {

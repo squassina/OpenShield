@@ -393,7 +393,10 @@ O resultado é `PASSED` com código de saída `0`, ou `FAILED` com o motivo e c�
 - `GET /api/v1/state` — snapshot completo atual do workspace (sem segredos).
 - `GET /api/v1/stream` — fluxo Server-Sent Events (SSE) em tempo real para UI, timers TTL e outbox.
 - `POST /api/v1/integrations/sync-all` — sincroniza e mede latência de todos os adaptadores cadastrados.
-- `POST /api/v1/ingest/events` — endpoint de ingestão na LAN aceitando objeto único `openshield.event.v1` ou `{ "events": [...] }`. Exige que `sourceIntegrationId` esteja previamente cadastrado (verificação estrita de proveniência).
+- `POST /api/v1/ingest/events` — endpoint de ingestão na LAN aceitando objeto único `openshield.event.v1` ou `{ "events": [...] }`. Exige que `sourceIntegrationId` esteja previamente cadastrado (verificação estrita de proveniência). Cada evento recebe seu próprio resultado em `statuses`, na ordem do envio: `accepted`, `duplicate`, `buffered` ou `rejected`.
+  - Um evento com campo ausente ou inválido é recusado (`rejected`), e `error` informa o motivo. Ele não é armazenado e pode ser corrigido e reenviado com o mesmo `eventId`. `sourceIntegrationId`, `eventType`, `severity` e `summary` são obrigatórios.
+  - O código HTTP resume o lote: `201` se ao menos um evento foi aceito; `202` se nenhum foi aceito, mas há repetidos ou em buffer; `403` se todos vieram de fontes não cadastradas; `400` se todos foram recusados por outros motivos. **Um `201` não significa que todos foram aceitos: verifique cada resultado.**
+  - Um `500` significa que nada do lote foi salvo. Envie o lote novamente.
 - `GET /api/v1/workspace/backup` / `POST /api/v1/workspace/restore` — exportação/importação de backup JSON sanitizado.
 - `POST /api/v1/ingest/router-logs?sourceIntegrationId=<id>` — recebe logs do roteador em texto puro ou JSON.
 - `GET /metrics` — métricas no formato Prometheus (`openshield_http_requests_total`, `openshield_events_ingested_total`, `openshield_outbox_pending_total`, entre outras).

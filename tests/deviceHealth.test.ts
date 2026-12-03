@@ -175,6 +175,14 @@ describe('deriveDeviceHealth', () => {
     expect(health.status).toBe('offline');
   });
 
+  it('shows a device of a service that was not checked as neither healthy nor offline', () => {
+    const dev = createDevice({ ip: '192.168.1.1', hostname: 'openwrt-casa' });
+    const state = createBaseState([dev]);
+    state.integrations[0].status = 'unchecked';
+
+    expect(deriveDeviceHealth(dev, state, NOW_MS).status).toBe('unchecked');
+  });
+
   it('marks device as offline when newest matching event explicitly reports reachable=false', () => {
     const dev = createDevice();
     const state = createBaseState([dev]);

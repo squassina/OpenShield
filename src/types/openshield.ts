@@ -23,7 +23,8 @@ export type IntegrationDomain =
   | 'threat_intel'
   | 'ai_runtime';
 
-export type IntegrationStatus = 'connected' | 'stale' | 'unavailable';
+/** `unchecked`: OpenShield has not contacted the service since it was added or changed. */
+export type IntegrationStatus = 'unchecked' | 'connected' | 'stale' | 'unavailable';
 
 export interface IntegrationAdapter {
   id: string;
@@ -52,6 +53,8 @@ export interface IntegrationAdapter {
     interfaces: string[];
   };
   lastLiveCheckMessage?: string;
+  /** Hash of the last data read, so that a sync does not count it again. Not included in backups. */
+  syncPosition?: string;
 }
 
 export type EventSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
@@ -76,6 +79,13 @@ export interface OpenShieldEventV1 {
   payload: Record<string, unknown>;
 }
 
+export interface DnsReading {
+  queries: number;
+  blocked: number;
+  since: string;
+  updatedAt: string;
+}
+
 export interface NetworkDevice {
   id: string;
   hostname: string;
@@ -90,6 +100,8 @@ export interface NetworkDevice {
   lastSeenAt: string;
   dnsQueries24h: number;
   blockedQueries24h: number;
+  /** Latest reading of each DNS service, by service ID. */
+  dnsReadings?: Record<string, DnsReading>;
   deviceType: 'router' | 'workstation' | 'mobile' | 'iot' | 'server';
 }
 
@@ -105,6 +117,12 @@ export interface DnsInsight {
   blockedCount: number;
   listStatus: 'monitored' | 'blocked' | 'allowed';
   lastQueriedAt: string;
+  /** Missing means `live`. */
+  dataSource?: 'mock' | 'live';
+  /** Latest reading of each DNS service, by service ID. */
+  readings?: Record<string, DnsReading>;
+  /** Label chosen by a person. A sync does not change it. */
+  manualStatus?: 'blocked' | 'allowed';
 }
 
 export interface IncidentTimelineStep {

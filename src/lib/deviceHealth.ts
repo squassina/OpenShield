@@ -5,7 +5,7 @@ import type {
   WorkspaceState,
 } from '../types/openshield';
 
-export type DeviceHealthStatus = 'online' | 'offline' | 'high_latency';
+export type DeviceHealthStatus = 'online' | 'offline' | 'high_latency' | 'unchecked';
 
 export interface DeviceHealthInfo {
   status: DeviceHealthStatus;
@@ -191,7 +191,7 @@ export function deriveDeviceHealth(
   }
 
   return {
-    status: 'online',
+    status: matchedAdapter?.status === 'unchecked' ? 'unchecked' : 'online',
     latencyMs,
     lastSeenMinutesAgo,
   };

@@ -125,6 +125,7 @@ export function OverviewView({
     (i) => i.status === 'open' || i.status === 'investigating',
   );
   const activeIntegrations = scopedIntegrations.filter((i) => i.status === 'connected').length;
+  const uncheckedIntegrations = scopedIntegrations.filter((i) => i.status === 'unchecked').length;
   const totalBlockedDns = scopedDnsInsights.reduce((acc, item) => acc + item.blockedCount, 0);
   const activeExecutions = scopedExecutions.filter(
     (e) => isOutstandingBlock(e) || e.status === 'awaiting_approval',
@@ -240,6 +241,8 @@ export function OverviewView({
               active: activeIntegrations,
               total: scopedIntegrations.length,
             })}
+            {uncheckedIntegrations > 0 &&
+              ` · ${t('overview.kpiDnsUnchecked', { count: uncheckedIntegrations })}`}
           </p>
         </div>
 

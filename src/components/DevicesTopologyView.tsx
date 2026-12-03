@@ -100,12 +100,19 @@ function DeviceHealthBadge({ health }: { health: DeviceHealthInfo }) {
               'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-300',
             dotClass: 'bg-amber-500 dark:bg-amber-400',
           }
-        : {
-            label: t('common.online'),
-            badgeClass:
-              'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300',
-            dotClass: 'bg-emerald-500 dark:bg-emerald-400',
-          };
+        : health.status === 'unchecked'
+          ? {
+              label: t('common.unchecked'),
+              badgeClass:
+                'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300',
+              dotClass: 'bg-slate-400 dark:bg-slate-500',
+            }
+          : {
+              label: t('common.online'),
+              badgeClass:
+                'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300',
+              dotClass: 'bg-emerald-500 dark:bg-emerald-400',
+            };
 
   const titleParts = [meta.label];
   if (health.latencyMs !== null) {
