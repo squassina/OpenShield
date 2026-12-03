@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type {
   ActionExecution,
   GatewayEnforcementDetail,
@@ -10,7 +11,6 @@ export interface FirewallEnforcementResult {
   enforcementMode: 'live' | 'simulated';
   ruleRef?: string;
   gatewayId?: string;
-  gatewayResults?: GatewayEnforcementDetail[];
   detail: string;
 }
 
@@ -19,7 +19,6 @@ export interface FirewallRuleTarget {
   targetIp?: string;
   actionType: 'nftables_temp_drop' | 'isolate_iot_segment';
   persistentUci?: boolean;
-  targetGatewayIds?: string[];
 }
 
 export interface FirewallReconciliationSummary {
@@ -29,33 +28,32 @@ export interface FirewallReconciliationSummary {
   errors: string[];
 }
 
-const IPV4_EXACT = /^(?:\d{1,3}\.){3}\d{1,3}$/;
-const IPV6_EXACT = /^[0-9a-fA-F:]{3,45}$/;
 const OPNSENSE_ALIAS_NAME = 'openshield_blocked';
 
 export function assertValidIp(rawIp: string): { ip: string; family: 'ip' | 'ip6' } {
-  const clean = normalizeIpAddress(rawIp);
-  if (IPV4_EXACT.test(clean)) {
-    const octets = clean.split('.').map(Number);
-    if (octets.every((o) => Number.isInteger(o) && o >= 0 && o <= 255)) {
-      return { ip: clean, family: 'ip' };
-    }
+  const ip = canonicalIp(rawIp);
+  const version = isIP(ip);
+  if (version === 0 || ip.includes('%')) {
+    throw new Error(`Endereço IP inválido para regra de firewall: "${rawIp}".`);
   }
-  if (IPV6_EXACT.test(clean) && clean.includes(':')) {
-    return { ip: clean, family: 'ip6' };
-  }
-  throw new Error(`Endereço IP inválido para regra de firewall: "${rawIp}".`);
+  return { ip, family: version === 6 ? 'ip6' : 'ip' };
 }
 
-/** One spelling per address, so that equal IPv6 addresses compare as equal. */
+/** One spelling per address, so that equal addresses compare as equal. */
 export function canonicalIp(raw: string): string {
   const ip = normalizeIpAddress(raw).toLowerCase();
   if (!ip.includes(':')) return ip;
+  let canonical: string;
   try {
-    return new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+    canonical = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
   } catch {
     return ip;
   }
+  // The URL parser writes an IPv4-mapped address as two hexadecimal groups.
+  const mapped = canonical.match(/^::ffff:([0-9a-f]+):([0-9a-f]+)$/);
+  if (!mapped) return canonical;
+  const [high, low] = [parseInt(mapped[1], 16), parseInt(mapped[2], 16)];
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
 }
 
 function isOpenWrtUbusAdapter(adapter: IntegrationAdapter): boolean {
@@ -77,7 +75,6 @@ function resolveOpenWrtUbusUrl(endpointUrl: string): string {
 export function selectLiveGatewayAdapters(
   integrations: IntegrationAdapter[],
   preferredSiteId?: string,
-  targetGatewayIds?: string[],
 ): IntegrationAdapter[] {
   const candidates = integrations.filter(
     (i) =>
@@ -85,12 +82,6 @@ export function selectLiveGatewayAdapters(
       Boolean(i.liveEndpointUrl?.trim()) &&
       (isOpenWrtUbusAdapter(i) || i.kind === 'opnsense-api'),
   );
-
-  if (targetGatewayIds && targetGatewayIds.length > 0) {
-    const wanted = new Set(targetGatewayIds);
-    const targeted = candidates.filter((c) => wanted.has(c.id));
-    if (targeted.length > 0) return targeted;
-  }
 
   if (preferredSiteId) {
     const siteMatched = candidates.filter((c) => c.siteId === preferredSiteId);
@@ -299,12 +290,7 @@ async function applyOpenWrtRule(
   target: FirewallRuleTarget,
   credentials: { username?: string; secret?: string },
 ): Promise<FirewallEnforcementResult> {
-  if (!target.targetIp) {
-    return {
-      enforcementMode: 'simulated',
-      detail: 'Simulado (regra sem IP alvo específico para nftables).',
-    };
-  }
+  if (!target.targetIp) throw new Error('Bloqueio sem IP alvo.');
 
   const ubusUrl = resolveOpenWrtUbusUrl(adapter.liveEndpointUrl);
   const username = credentials.username || process.env.OPENSHIELD_OPENWRT_USERNAME || '';
@@ -440,12 +426,7 @@ async function applyOpnsenseRule(
   target: FirewallRuleTarget,
   credentials: { username?: string; secret?: string },
 ): Promise<FirewallEnforcementResult> {
-  if (!target.targetIp) {
-    return {
-      enforcementMode: 'simulated',
-      detail: 'Simulado (regra sem IP alvo específico para alias OPNsense).',
-    };
-  }
+  if (!target.targetIp) throw new Error('Bloqueio sem IP alvo.');
   const { ip } = assertValidIp(target.targetIp);
   const baseUrl = adapter.liveEndpointUrl.replace(/\/api.*$/, '').replace(/\/+$/, '');
   const headers = buildOpnsenseAuthHeader(credentials);
@@ -547,81 +528,30 @@ async function rollbackOpnsenseRule(
   };
 }
 
+/**
+ * Applies a rule on every given gateway, and returns one result per gateway.
+ * `failed` does not prove that no rule exists, because a reply can be lost.
+ */
 export async function applyFirewallRuleLive(
-  integrations: IntegrationAdapter[],
+  gateways: IntegrationAdapter[],
   target: FirewallRuleTarget,
   getCredential: (integrationId: string) => { username?: string; secret?: string } | null,
-  preferredSiteId?: string,
-): Promise<FirewallEnforcementResult> {
-  const gateways = selectLiveGatewayAdapters(
-    integrations,
-    preferredSiteId,
-    target.targetGatewayIds,
+): Promise<GatewayEnforcementDetail[]> {
+  return Promise.all(
+    gateways.map(async (gw): Promise<GatewayEnforcementDetail> => {
+      const base = { gatewayId: gw.id, gatewayName: gw.name, enforcementMode: 'live' } as const;
+      const creds = getCredential(gw.id) ?? {};
+      try {
+        const res =
+          gw.kind === 'openwrt-rpcd'
+            ? await applyOpenWrtRule(gw, target, creds)
+            : await applyOpnsenseRule(gw, target, creds);
+        return { ...base, status: 'applied', ruleRef: res.ruleRef, detail: res.detail };
+      } catch (err) {
+        return { ...base, status: 'failed', detail: err instanceof Error ? err.message : 'Falha desconhecida no gateway.' };
+      }
+    }),
   );
-  if (gateways.length === 0) {
-    return {
-      enforcementMode: 'simulated',
-      detail:
-        'Contenção registrada em modo simulado (nenhum gateway OpenWrt ubus ou OPNsense configurado em API Real).',
-    };
-  }
-
-  if (!target.targetIp) {
-    return {
-      enforcementMode: 'simulated',
-      detail: 'Simulado (regra sem IP alvo específico para firewall).',
-    };
-  }
-
-  const gatewayResults: GatewayEnforcementDetail[] = [];
-  const errors: string[] = [];
-
-  for (const gw of gateways) {
-    const creds = getCredential(gw.id) ?? {};
-    try {
-      const res =
-        gw.kind === 'openwrt-rpcd'
-          ? await applyOpenWrtRule(gw, target, creds)
-          : await applyOpnsenseRule(gw, target, creds);
-      gatewayResults.push({
-        gatewayId: gw.id,
-        gatewayName: gw.name,
-        enforcementMode: res.enforcementMode,
-        ruleRef: res.ruleRef,
-        status: 'applied',
-        detail: res.detail,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Falha desconhecida no gateway.';
-      errors.push(`${gw.name}: ${msg}`);
-      gatewayResults.push({
-        gatewayId: gw.id,
-        gatewayName: gw.name,
-        enforcementMode: 'simulated',
-        status: 'failed',
-        detail: msg,
-      });
-    }
-  }
-
-  const applied = gatewayResults.filter((r) => r.status === 'applied' && r.enforcementMode === 'live');
-  if (applied.length === 0) {
-    throw new Error(errors.join(' | ') || 'Falha ao aplicar regra em todos os gateways do site.');
-  }
-
-  const ruleRefs = applied.map((r) => r.ruleRef).filter(Boolean).join(' + ');
-  const summaryDetail =
-    applied.length === gateways.length
-      ? applied.map((r) => r.detail).join(' | ')
-      : `Aplicado em ${applied.length}/${gateways.length} gateway(s): ${applied.map((r) => r.gatewayName).join(', ')}. Falhas: ${errors.join(' | ')}`;
-
-  return {
-    enforcementMode: 'live',
-    gatewayId: applied[0].gatewayId,
-    ruleRef: ruleRefs || undefined,
-    gatewayResults,
-    detail: summaryDetail,
-  };
 }
 
 /**

@@ -138,7 +138,7 @@ export const en = {
     policyToggledEnabled: 'enabled',
     policyToggledDisabled: 'disabled',
     policyEvaluated: 'Deterministic evaluation recorded in Executions.',
-    l3Approved: 'L3 action approved and verified.',
+    l3Approved: 'L3 action approved. See the result in Executions.',
     rollbackDone: 'Rollback completed.',
     rollbackPending: 'Removal not confirmed yet. OpenShield will keep trying every 30 seconds.',
     blockClosed: 'Block closed. The manual cleanup was recorded in the audit log.',

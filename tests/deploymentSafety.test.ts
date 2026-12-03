@@ -16,6 +16,7 @@ describe('docker-compose.yml', () => {
     'OPENSHIELD_ADMIN_PASSWORD',
     'OPENSHIELD_SESSION_SECRET',
     'OPENSHIELD_INGEST_TOKEN',
+    'OPENSHIELD_PROTECTED_IPS',
     'APP_URL',
   ])('passes %s to the main service', (name) => {
     expect(mainService).toContain(`\n      ${name}: \${${name}:-}\n`);

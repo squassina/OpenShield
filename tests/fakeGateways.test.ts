@@ -30,14 +30,14 @@ it('applies and removes a block on OpenWrt and OPNsense', async () => {
     { ...block, actionType: 'nftables_temp_drop' },
     () => credentials,
   );
-  expect(applied.gatewayResults?.map((result) => result.status)).toEqual(['applied', 'applied']);
+  expect(applied.map((result) => result.status)).toEqual(['applied', 'applied']);
   expect(openwrt.nftRules?.map((rule) => rule.chain)).toEqual(['input', 'forward']);
   expect(openwrt.uciSections.size).toBe(1);
   expect([...opnsense.alias]).toEqual(['203.0.113.7']);
 
   await rollbackFirewallRuleLive(
     gateways,
-    { ...block, gatewayResults: applied.gatewayResults ?? [] },
+    { ...block, gatewayResults: applied },
     () => credentials,
   );
   expect(openwrt.nftRules).toEqual([]);

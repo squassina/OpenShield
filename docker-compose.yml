@@ -44,6 +44,8 @@ services:
       OPENSHIELD_SESSION_SECRET: ${OPENSHIELD_SESSION_SECRET:-}
       OPENSHIELD_INGEST_TOKEN: ${OPENSHIELD_INGEST_TOKEN:-}
       APP_URL: ${APP_URL:-}
+      # Endereços que nunca podem ser bloqueados. Inclua o IP do host Docker na LAN
+      OPENSHIELD_PROTECTED_IPS: ${OPENSHIELD_PROTECTED_IPS:-}
       # Opcionais (a maior parte das URLs e credenciais pode ser configurada direto pela UI em Configurações)
       OPENSHIELD_OPENWRT_URL: ${OPENSHIELD_OPENWRT_URL:-}
       OPENSHIELD_OPENWRT_USERNAME: ${OPENSHIELD_OPENWRT_USERNAME:-}

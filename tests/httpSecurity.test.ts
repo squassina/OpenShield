@@ -295,3 +295,52 @@ describe('manual close of a block', () => {
     expect((await close('act-1', true)).status).toBe(409);
   });
 });
+
+describe('block refusals', () => {
+  it('does not start with an invalid protected address', async () => {
+    await expect(startTestServer({ OPENSHIELD_PROTECTED_IPS: '192.168.1.300' })).rejects.toThrow(
+      /OPENSHIELD_PROTECTED_IPS.*192\.168\.1\.300/,
+    );
+  });
+
+  it('returns 409 with a code for protected addresses and duplicate blocks on every route', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openshield-refusal-'));
+    const dbPath = path.join(dir, 'openshield.sqlite3');
+    const persistence = new SqlitePersistence(dbPath);
+    const state = new OpenShieldStore(persistence).getState();
+    state.context.globalAutonomy = 'L3';
+    state.integrations = [
+      // Nothing listens on this port, and every block below is refused before a gateway call.
+      { id: 'gw', name: 'gw', kind: 'openwrt-rpcd', domain: 'gateway', mode: 'live', liveEndpointUrl: 'http://127.0.0.1:9/ubus' },
+    ] as WorkspaceState['integrations'];
+    const targets = { protected: '198.51.100.5', duplicate: '203.0.113.7' };
+    state.devices = Object.entries(targets).map(([id, ip]) => ({ id, hostname: id, ip })) as WorkspaceState['devices'];
+    state.incidents = Object.keys(targets).map((id) => ({
+      id, deviceId: id, deviceHostname: id, status: 'open', eventIds: [], riskFactors: [], title: id,
+    })) as unknown as WorkspaceState['incidents'];
+    state.routerAccessAttempts = Object.entries(targets).map(([id, srcIp]) => ({
+      id, srcIp, service: 'ssh', status: 'observed', linkedIncidentId: id,
+    })) as WorkspaceState['routerAccessAttempts'];
+    const base = { enforcementMode: 'live', actionType: 'nftables_temp_drop', ttlSeconds: 60 };
+    state.executions = [
+      { ...base, id: 'old', targetIp: targets.duplicate, status: 'verified', expiresAt: '2999-01-01T00:00:00.000Z', gatewayResults: [{ gatewayId: 'gw', status: 'applied' }] },
+      ...Object.entries(targets).map(([id, targetIp]) => ({ ...base, id: `l3-${id}`, incidentId: id, targetIp, status: 'awaiting_approval', enforcementMode: 'simulated' })),
+    ] as WorkspaceState['executions'];
+    persistence.saveSnapshot(state);
+
+    const server = await startTestServer({ OPENSHIELD_DB_PATH: dbPath, OPENSHIELD_PROTECTED_IPS: targets.protected });
+    try {
+      for (const [id, code] of [['protected', 'PROTECTED_ADDRESS'], ['duplicate', 'BLOCK_OUTSTANDING']]) {
+        const replies = [
+          await send(server, 'POST', '/api/v1/actions/propose', { incidentId: id, policyId: 'pol-iot-quarantine' }),
+          await send(server, 'POST', `/api/v1/actions/l3-${id}/approve`),
+          await send(server, 'POST', `/api/v1/router-access/${id}/block`),
+        ];
+        expect(replies.map((r) => [r.status, r.json.code])).toEqual(Array(3).fill([409, code]));
+      }
+    } finally {
+      await server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

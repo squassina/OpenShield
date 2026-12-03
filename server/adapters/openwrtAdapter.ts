@@ -255,7 +255,7 @@ function extractHostIp(endpointUrl: string): string {
 const ROUTER_MGMT_PORTS = new Set([22, 23, 80, 443, 8080, 8443]);
 
 export function normalizeIpAddress(raw: string): string {
-  return raw.trim().replace(/^::ffff:/i, '').replace(/^\[|\]$/g, '');
+  return raw.trim().replace(/^::ffff:(?=\d+\.)/i, '').replace(/^\[|\]$/g, '');
 }
 
 function isUsableSourceIp(ip: string): boolean {

@@ -23,9 +23,17 @@ import { AuthService } from './server/auth.ts';
 import { OpenShieldError } from './server/errors.ts';
 import { HostMetricsCollector } from './server/hostMetrics.ts';
 import { OpenShieldStore } from './server/openshieldStore.ts';
+import { parseProtectedIps } from './server/protectedAddresses.ts';
 import { hasValidIngestToken, isAllowedOrigin, isIngestTokenConfigured } from './server/requestGuards.ts';
 
 dotenv.config();
+
+try {
+  parseProtectedIps();
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
@@ -733,7 +741,7 @@ app.post('/api/v1/actions/propose', async (req, res) => {
     const result = await store.proposePolicyAction(body);
     res.status(201).json(result);
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Ação bloqueada pela política.' });
+    sendError(res, err, 403, 'Ação bloqueada pela política.');
   }
 });
 
@@ -742,7 +750,7 @@ app.post('/api/v1/actions/:id/approve', async (req, res) => {
     const state = await store.approveL3Execution(req.params.id);
     res.json(state);
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Falha ao aprovar ação L3.' });
+    sendError(res, err, 403, 'Falha ao aprovar ação L3.');
   }
 });
 
@@ -786,7 +794,7 @@ app.post('/api/v1/router-access/:id/block', async (req, res) => {
       msg.includes('Kill Switch') || msg.includes('RBAC') || msg.includes('Permissão')
         ? 403
         : 400;
-    res.status(status).json({ error: msg });
+    sendError(res, err, status, msg);
   }
 });
 

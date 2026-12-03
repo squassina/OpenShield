@@ -138,7 +138,7 @@ export const ptBR = {
     policyToggledEnabled: 'habilitada',
     policyToggledDisabled: 'desabilitada',
     policyEvaluated: 'Avaliação determinística registrada em Execuções.',
-    l3Approved: 'Ação L3 aprovada e verificada.',
+    l3Approved: 'Ação L3 aprovada. Veja o resultado em Execuções.',
     rollbackDone: 'Rollback concluído.',
     rollbackPending: 'Remoção ainda não confirmada. O OpenShield continuará tentando a cada 30 segundos.',
     blockClosed: 'Bloqueio encerrado. A limpeza manual foi registrada na auditoria.',
