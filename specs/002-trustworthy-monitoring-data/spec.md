@@ -6,7 +6,7 @@
 
 **Status**: Draft
 
-**Input**: User description: "using the report" (the repository audit of 2026-12-03, made after feature 001 was merged, findings 1-18)
+**Input**: User description: "using the report" (the repository audit of 2026-12-03, made after feature 001 was merged, findings 1-18). Extended on the same day with the new findings of the second audit (19-28).
 
 ## Audit Findings Covered
 
@@ -30,6 +30,18 @@
 | 16 | Local AI gets only 12 seconds | US7 |
 | 17 | Repeated code and unused packages | US7 |
 | 18 | `PLAN.md` is out of date | US7 |
+| 19 | A block goes to another site's router when its own site has none | US3 |
+| 20 | A broken backup file can stop OpenShield from starting | US8 |
+| 21 | One click deletes the whole setup | US8 |
+| 22 | The active site can be one that does not exist, and a removed site hides its services | US8 |
+| 23 | The traffic chart shows invented numbers | US5 |
+| 24 | The attack map guesses countries | US5 |
+| 25 | A healthy device is shown as offline because its address is part of another one | US5 |
+| 26 | An alert can open the incident of another attacker | US5 |
+| 27 | Two AI settings have no effect | US5 |
+| 28 | The Docker image contains packages that the server does not use | US7 |
+
+The second audit also repeated findings 1-18 that are still open. They keep their numbers here.
 
 **Correction to finding 5**: the report said that the interface never uses the "handshake" action. It does: each service has a Handshake button. The button must be removed together with the action.
 
@@ -88,6 +100,7 @@ When an alert arrives, the operator sees one incident per attacker, at the site 
 3. **Given** an incident for `203.0.113.10`, **When** an alert arrives for `203.0.113.1`, **Then** it becomes a separate incident.
 4. **Given** the same private address at two sites, **When** both cause alerts, **Then** there are two incidents.
 5. **Given** a login attempt whose user name contains `from 198.51.100.1`, **When** the log is read, **Then** the real source address is recorded, not `198.51.100.1`.
+6. **Given** an incident at a site without a real gateway, and a real gateway at another site, **When** the operator blocks the attacker, **Then** the block is refused with the reason, no gateway is contacted, and the incident is not shown as contained.
 
 ---
 
@@ -125,6 +138,10 @@ The owner can trust a status. Simulated data is never mixed with real devices.
 2. **Given** a working Pi-hole, AdGuard Home, OpenWrt or Ollama, **When** the owner tests the connection, **Then** the result is "connected".
 3. **Given** a simulated service, **When** it is synced, **Then** no real device, counter or risk score changes.
 4. **Given** a sample event sent from the interface, **When** it is stored, **Then** it is labelled as simulated.
+5. **Given** the overview, **When** it is opened, **Then** it shows no traffic volume and no country that OpenShield would have to guess.
+6. **Given** an offline service at `192.168.1.10`, **When** the device `192.168.1.1` is shown, **Then** its status does not depend on that service.
+7. **Given** an incident for `203.0.113.10`, **When** an alert from `203.0.113.1` is opened, **Then** it does not lead to that incident.
+8. **Given** the AI sensitivity settings, **When** they are opened, **Then** every setting shown changes what OpenShield detects.
 
 ---
 
@@ -158,6 +175,26 @@ The owner gets the tested package versions in Docker, and can use local AI on a 
 1. **Given** the repository, **When** the Docker image is built, **Then** its package versions match the lock file tested by CI.
 2. **Given** a local AI that answers in 60 seconds, **When** an incident is analysed, **Then** the answer is shown.
 3. **Given** `PLAN.md`, **When** someone reads it, **Then** it lists only open work.
+4. **Given** the finished Docker image, **When** its packages are listed, **Then** it contains only those that the running server uses.
+
+---
+
+### User Story 8 - Changing the setup cannot break or lose it (Priority: P1)
+
+An administrator can restore a backup, reset the setup and change sites without a broken start, an accidental loss or hidden services.
+
+**Why this priority**: A damaged backup file can stop OpenShield at every start, and needs a manual database repair. The code for this start check is new in this feature, so it must be fixed before release.
+
+**Independent Test**: Restore backups with one broken entry each, and restart. Cancel each deleting action. Switch the profile with custom sites.
+
+**Acceptance Scenarios**:
+
+1. **Given** a backup with one broken service, device, DNS entry, policy or site, **When** it is restored, **Then** it is refused, the message names the entry, nothing changes, and active blocks stay.
+2. **Given** a backup exported by this or an earlier version, **When** it is restored and OpenShield restarts, **Then** it starts normally.
+3. **Given** the buttons for demo load, reset, restore and service removal, **When** one is pressed, **Then** a question says what will be lost, and nothing happens if the user cancels.
+4. **Given** sites other than the built-in ones, **When** the profile is switched, or the setup is reset, **Then** the active site is one that exists.
+5. **Given** a site that still has services or devices, **When** someone removes it, **Then** it is refused, and the message says how many remain.
+6. **Given** services of a site that an earlier version removed, **When** OpenShield starts, **Then** that site is listed again, so that they are visible.
 
 ### Edge Cases
 
@@ -169,6 +206,9 @@ The owner gets the tested package versions in Docker, and can use local AI on a 
 - Incidents created before the upgrade may already mix addresses. They are kept, but new alerts with an address do not join them.
 - The environment administrator has no stored user. Their session ends when the environment password changes or is removed.
 - Users behind one reverse proxy share an address, so one person's failed logins can delay others. Existing sessions are not affected.
+- A site without a real gateway, while no other site has one either: the block is simulated and labelled as such, as today.
+- The incident of a block that waits for approval no longer exists: the approval is refused, because the site is unknown.
+- No site has the chosen profile: the profile changes, and the active site stays.
 - An event has a date in the far future or an invalid date: it is refused as invalid.
 - The owner's service redirects from `http` to `https`: it stops working until the final address is configured.
 
@@ -199,6 +239,8 @@ The owner gets the tested package versions in Docker, and can use local AI on a 
 - **FR-013**: The source address in a router log MUST be the one written by the logging service, not one that a remote user can insert.
 - **FR-014**: An incident's severity MUST rise when a more severe alert joins it.
 
+- **FR-031**: A block of an address MUST contact only real gateways of the incident's site. If that site has none but another site does, the block MUST be refused with a reason, and nothing MUST be recorded as blocked or contained.
+
 **Alerts and events**
 
 - **FR-015**: Reading the same source data again MUST NOT create another event, attempt, risk increase or message. This MUST hold after a restart.
@@ -213,15 +255,25 @@ The owner gets the tested package versions in Docker, and can use local AI on a 
 - **FR-021**: The connection test MUST use the same request as a normal sync of that service type.
 - **FR-022**: Simulated syncs and sample events MUST be labelled as simulated and MUST NOT change real devices. Simulated DNS entries already stored by earlier versions MUST be removed.
 
+- **FR-032**: The overview MUST NOT show traffic volumes or countries that no source reported. The traffic part of the telemetry card and the attack map MUST be removed. The rest of the card MUST say that it uses only the latest stored events.
+- **FR-033**: A device's status MUST depend on a service only if both have exactly the same address or host name. An alert MUST lead only to an incident that contains it, or that has the same site and the same device or exactly the same source address.
+- **FR-034**: Settings that change nothing MUST be removed. This applies to the DNS burst limit and the latency spike limit.
+
 **Load and storage**
 
 - **FR-023**: A batch of events MUST be saved and shown once, as one unit.
 - **FR-024**: Stored events, audit records, incidents, incident timelines and finished blocks MUST have the limits in [data-model.md](./data-model.md#retention). The companion node's events MUST also have a limit.
 - **FR-025**: Cleanup MUST NOT delete unfinished blocks or incidents that are not closed. Open incidents MUST also have a limit. The system MUST close those over the limit with a recorded reason before they can be deleted, and MUST NOT close one that has an unfinished block.
 
+**Setup changes**
+
+- **FR-035**: A backup MUST be checked completely before anything changes, including active blocks. One invalid entry MUST refuse the whole file, with a message that names the entry. Backups exported by earlier versions MUST stay valid.
+- **FR-036**: Demo load, reset, restore and service removal MUST ask for confirmation first, and say what will be lost.
+- **FR-037**: The active site MUST always be in the site list. A site that still has services or devices MUST NOT be removed. Sites that are missing from the list but still used MUST be listed again.
+
 **Delivery and maintenance**
 
-- **FR-026**: Docker builds MUST install exactly the package versions in the tested lock file. The repository MUST have one lock file.
+- **FR-026**: Docker builds MUST install exactly the package versions in the tested lock file. The repository MUST have one lock file. The finished image MUST contain only the packages that the running server uses.
 - **FR-027**: A local AI answer MUST be allowed at least 120 seconds.
 - **FR-028**: Rules changed by this feature MUST exist in one place in the main server. Unused direct packages MUST be removed.
 - **FR-029**: `README.md` and `PLAN.md` MUST match the new behaviour. New interface text MUST exist in English and Brazilian Portuguese.
@@ -247,20 +299,26 @@ The owner gets the tested package versions in Docker, and can use local AI on a 
 - **SC-005**: A deleted user's next request is refused, and their open live view closes within 15 seconds.
 - **SC-006**: No secret reaches a second server in any redirect test.
 - **SC-007**: A batch of 500 events takes under 250 ms, and other requests are answered in under 500 ms during 100 wrong logins, on the machine used for the audit.
-- **SC-008**: All existing checks pass, and findings 1-17 each have at least one new check.
+- **SC-008**: All existing checks pass, and findings 1-17 and 19-28 each have at least one new check.
+- **SC-009**: 100% of the broken backups in the tests are refused without any change, and OpenShield starts after each attempt.
+- **SC-010**: Every number on the overview comes from stored data. None is estimated from another number.
 
 ## Assumptions
 
 - The report's findings are all in scope, because the owner asked for a plan "using the report".
 - The supported size is unchanged: one server process, a few users, about 20 services and 100 devices.
 - The active site stays shared by all users. Auditors therefore cannot switch it. A site selection per user is a separate feature.
+- The owner decided on 2026-12-03 to remove the attack map and the traffic chart. None of the built-in sources reports countries or traffic volumes, so both would stay empty with real data only.
 - Retention limits are fixed values, not settings. They can become settings if someone needs that.
 - Sessions from before the upgrade need one new login.
 - Open tasks T052, T054 and T055 of feature 001 stay there. Finding 18 completes T053.
 
 ## Out of Scope
 
-- The smaller findings that the report left out.
+- The smaller findings that the reports left out, including the old public branch `fix/vite-base`, which still contains the removed database file. The owner can delete that branch.
+- Merging the five copies of the site filter in the overview code. They agree today, and this feature does not change them. Removing the map deletes one copy.
+- A country database or traffic measurement. Each would be a new feature.
+- Choosing DNS servers by site. A domain block still goes to every real DNS server.
 - More than 25 node events between two syncs. The node returns only the newest 25, as today.
 - Detecting the home network's public address in text prepared for cloud AI.
 - A separate limit for logins behind a reverse proxy.

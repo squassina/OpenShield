@@ -24,7 +24,7 @@ Expected: every command succeeds. [plan.md](./plan.md#delivery-order) maps each 
 The focused suites must prove these outcomes:
 
 ```bash
-npx vitest run tests/monitoringData.test.ts tests/sessionSafety.test.ts tests/cloudPrivacy.test.ts
+npx vitest run tests/monitoringData.test.ts tests/sessionSafety.test.ts tests/cloudPrivacy.test.ts tests/setupSafety.test.ts
 ```
 
 1. Every Pi-hole session is closed, also after an error.
@@ -36,6 +36,9 @@ npx vitest run tests/monitoringData.test.ts tests/sessionSafety.test.ts tests/cl
 7. A deleted user is refused, and their live view closes.
 8. An auditor cannot change the profile, the active site or events.
 9. Cleanup keeps active blocks and open incidents.
+10. A block at a site without a real gateway contacts no other site.
+11. A backup with one broken entry changes nothing, and OpenShield starts afterwards.
+12. The active site always exists.
 
 ## Pi-hole session check
 
@@ -70,6 +73,16 @@ With login enabled and two browsers:
 3. Log in as an auditor. Expected: profile, site and sample event actions are refused.
 4. Enter a wrong password 11 times. Expected: the last reply asks you to wait.
 
+## Setup checks in the dashboard
+
+Use a temporary `OPENSHIELD_DB_PATH`.
+
+1. Press demo load, reset, restore and service removal, and cancel each question. Expected: nothing changes.
+2. Export a backup, delete the `domain` of one DNS entry in the file, and restore it. Expected: the message names that entry, and nothing changes.
+3. Restart OpenShield. Expected: it starts.
+4. Open the overview. Expected: no attack map, no traffic volumes, and the card of drops and latency still works in both languages.
+5. Open the AI sensitivity settings. Expected: only the risk limit and the low severity option remain, and the presets still work.
+
 ## Status check
 
 Add a real service that is switched off. Expected: it is shown as "not checked" until the first sync, then as unavailable, with one message.
@@ -80,10 +93,11 @@ Add a real service that is switched off. Expected: it is shown as "not checked" 
 docker build -t openshield-check .
 docker run --rm openshield-check node -p "require('/app/node_modules/express/package.json').version"
 node -p "require('./package-lock.json').packages['node_modules/express'].version"
+docker run --rm openshield-check npm ls --omit=dev --depth=0
 docker rmi openshield-check
 ```
 
-Expected: both version numbers are equal.
+Expected: both version numbers are equal. The list contains only `@google/genai`, `dotenv`, `express` and `nodemailer`.
 
 ## OpenWrt check
 

@@ -72,6 +72,19 @@ The event is always stored with `dataSource: "mock"`. Invalid fields give `400`.
 - `PATCH /api/v1/integrations/:id/mode` with `live` runs a normal sync. `diagnostic` contains its result or error. The HTTP status is `200` in both cases, as today.
 - A service that redirects gives an error with the protocol, host and port of the new address. Nothing is sent there.
 
+## Blocks
+
+These routes can also return `409 {"error":"...","code":"NO_GATEWAY_AT_SITE"}`: proposing an action, approving one, and blocking an access attempt. It means that the incident's site has no real gateway, but another site has one. No gateway is contacted and nothing is saved as blocked. A request that waits for approval stays in `awaiting_approval`.
+
+## Setup
+
+| Route | Change |
+|---|---|
+| Backup restore | `400` if any entry breaks a rule in [data-model.md](../data-model.md#backup-file). Nothing changes, and active blocks stay |
+| `DELETE /api/v1/sites/:id` | `400` while services or devices use the site |
+| `PATCH /api/v1/context` with `profile` | `activeSiteId` in the reply is always a listed site |
+| `PATCH /api/v1/context` with `aiSensitivity` | `dnsBurstThresholdPerMin` and `latencySpikeFactor` are ignored and no longer returned |
+
 ## Companion node
 
 Routes and replies are unchanged. Only the newest 100,000 events are kept.

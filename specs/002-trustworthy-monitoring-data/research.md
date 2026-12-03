@@ -199,9 +199,11 @@ Keep routine audit records, including refused event sources, for less time than 
 
 ## 17. Docker and packages
 
-**Decision**: Copy `package-lock.json` and use `npm ci` in both stages. Delete `bun.lock` and the README mention of bun. Remove `autoprefixer` and `esbuild`.
+**Decision**: Copy `package-lock.json` and use `npm ci` in both stages. Delete `bun.lock` and the README mention of bun. Remove `autoprefixer`, `esbuild` and `motion`. Keep only `@google/genai`, `dotenv`, `express` and `nodemailer` in `dependencies`, because the server imports nothing else in production. Move the others to `devDependencies`.
 
 **Rationale**: **Measured** in a scratch copy: without both packages, the type check and build pass, and all tests pass except two that need a git repository. The image builds with `npm ci` on Alpine and contains the locked versions.
+
+**Measured** again with `motion` removed and the packages split: the type check, the build and 372 of 374 tests passed. The same two tests need a git repository. After `npm ci --omit=dev`, `node_modules` had 37 MB, and the server answered `200` for the health check and the page. This was run directly on the host, not in the Docker image.
 
 **Alternatives considered**: Keep both lock files in step. Rejected because CI tests only one.
 
@@ -212,3 +214,73 @@ Keep routine audit records, including refused event sources, for less time than 
 **Rationale**: Each would otherwise need the same fix two to eight times.
 
 **Alternatives considered**: Split `OpenShieldStore` now. Rejected because it would hide the behaviour changes in a large move.
+
+## 19. Gateways of a site
+
+**Decision**: When a site is given, `selectLiveGatewayAdapters` returns only its real gateways. If there are none but another site has one, `applyBlock` refuses with `409` and the code `NO_GATEWAY_AT_SITE`, before it saves or contacts anything. If no site has a real gateway, the block is simulated as today. An approval whose incident no longer exists is refused, because an unknown site would mean all gateways.
+
+Calls without a site stay as they are. They remove rules and check protected addresses, and need all gateways.
+
+**Rationale**: **Measured**: a block for a home incident was applied on the office router, and the incident became "contained".
+
+**Alternatives considered**: Simulate the block at that site. Rejected because the incident would be shown as contained while a real network is under attack.
+
+## 20. Backup files
+
+**Decision**: Check the whole file in `server/backupInput.ts` before `runMaintenance`, because that step already removes active blocks. Use the rules in [data-model.md](./data-model.md#backup-file). Check only the fields that the code needs to run, so that files of earlier versions stay valid.
+
+**Rationale**: **Measured**: a DNS entry without `domain` was accepted, and the next start failed in `cleanOldDnsEntries`. An empty device was accepted, and then every new alert failed. An empty service failed halfway, with the workspace already changed in memory.
+
+**Alternatives considered**:
+- Skip broken entries. Rejected because a restore that silently loses devices looks complete.
+- Catch errors at start. Rejected because it hides damage, and the other failures would remain.
+- A schema library. Rejected because a few checks like those in `eventInput.ts` are enough.
+
+## 21. Confirmation
+
+**Decision**: Ask with `window.confirm` in `src/App.tsx` before demo load, reset, restore and service removal. Use one small function for the four calls.
+
+The project has no browser test tool. The automated check reads `src/App.tsx` and fails if one of the four API calls is made outside that function. [quickstart.md](./quickstart.md) has the manual check.
+
+**Rationale**: Reset and demo load delete all saved passwords and stored events, and backups contain neither.
+
+**Alternatives considered**: A dialog of our own, or a browser test tool. Rejected because the browser already has an accessible dialog, and one check does not justify a new package.
+
+## 22. Sites that do not exist
+
+**Decision**: One function in `server/openshieldStore.ts` repairs the site list. Run it at start and after a restore, reset, demo load and profile switch:
+
+1. A site ID that a service or device uses, but that is not in the list, is added with its ID as name and the profile `business`.
+2. If the active site is not in the list, the first site with the current profile becomes active, or else the first site.
+
+A profile switch chooses the first site with the new profile. Removing a site is refused while services or devices use it.
+
+**Rationale**: **Measured**: with the sites `home` and `office`, a profile switch made `site-office-sp` active, which was not in the list. Removing a site left its gateway with the old ID. Reset and demo load keep the old active site but replace the list.
+
+**Alternatives considered**: Move the services to another site. Rejected because a guess could send blocks to the wrong router.
+
+## 23. Traffic volumes and attack map
+
+**Decision**: Delete both. Keep the chart of drops, blocked DNS queries and latency. Rename the card, and say that it uses only the latest stored events. Move `normalizeIp` to `src/lib/ip.ts`, because alerts, the timeline and device health need it.
+
+**Rationale**: A search of the server and the companion node found no built-in source that sends a country or traffic bytes in its events. Only one demo event has bytes. The chart used fixed sizes, for example 320 bytes per DNS query. **Measured**: the map showed `8.8.8.8` as Canada. The owner chose removal on 2026-12-03.
+
+**Alternatives considered**:
+- Show only real data. Rejected by the owner, because both would stay empty.
+- A country database. It needs a licence check and regular updates, so it would be a separate feature.
+
+## 24. Exact matches on screen
+
+**Decision**: In `src/lib/deviceHealth.ts`, compare the device's address and name with the host name of the service URL. An invalid URL matches nothing. In `src/lib/anomalyAlerts.ts`, replace the text search with the incident's site and device ID, where the ID is the known device or `src-<address>`.
+
+**Rationale**: **Measured**: with the service at `192.168.1.10` unavailable, the device `192.168.1.1` was shown as offline. An alert from `203.0.113.1` led to a closed incident of `203.0.113.10`.
+
+**Alternatives considered**: None. This is the rule that section 9 uses on the server.
+
+## 25. AI settings without effect
+
+**Decision**: Remove `dnsBurstThresholdPerMin` and `latencySpikeFactor` from the type, the store, the screen and both languages. Ignore them in saved data and requests. Keep the risk limit and the low severity option, which the correlator uses.
+
+**Rationale**: A search found no detection code that reads the two values.
+
+**Alternatives considered**: Build the detection. Rejected because nobody asked for it, and the DNS sync reads only a sample of queries.

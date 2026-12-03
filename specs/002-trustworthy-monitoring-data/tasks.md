@@ -32,7 +32,7 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 
 **Purpose**: Shared fields, event checks and batch saving
 
-**⚠️ CRITICAL**: US3, US4, US5 and US6 cannot start before this phase is complete. US2 and US7 can. In US1, T010-T015 can.
+**⚠️ CRITICAL**: US3, US4, US5 and US6 cannot start before this phase is complete. US2, US7 and US8 can. In US1, T010-T015 can.
 
 - [X] T057 [P] Add a failing test in `tests/deviceHealth.test.ts` that `unchecked` is shown neither as healthy nor as offline. Do this before T002 (FR-020)
 - [X] T002 Add the new optional fields and status in `src/types/openshield.ts` as defined in `data-model.md` for `Integration.status`, `Integration.syncPosition`, `Device.dnsReadings`, `DNS entry.dataSource`, `DNS entry.readings` and `DNS entry.manualStatus`. Show `unchecked` as a neutral state wherever a status is displayed: `src/lib/deviceHealth.ts`, `src/components/OverviewView.tsx`, `src/components/NetworkHealthCard.tsx`, `src/components/IntegrationsView.tsx`, `src/components/OverviewTopologyMap.tsx` and both locale files (FR-020)
@@ -78,7 +78,33 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 
 ---
 
-## Phase 4: User Story 2 - Only the right people and servers get access (Priority: P1)
+## Phase 4: User Story 8 - Changing the setup cannot break or lose it (Priority: P1)
+
+**Goal**: A broken backup changes nothing, deleting actions ask first, and the active site always exists.
+
+**⚠️ Do this phase before any release**: the start check of T018 fails on a broken backup that was restored.
+
+**Independent Test**: Run `npx vitest run tests/setupSafety.test.ts` and the setup checks 1-3 in `quickstart.md`.
+
+### Tests for User Story 8
+
+- [ ] T076 [US8] Add failing tests in `tests/setupSafety.test.ts` for backups: one case for each rule under Backup file in `data-model.md`, each with one broken entry. The restore is refused and names the list, position and field, the workspace and saved credentials stay equal, an active block is not removed, and OpenShield starts again. An export of the demo setup, and one without the fields that this feature adds, are restored and survive a restart (FR-035)
+- [ ] T077 [US8] Add failing tests in `tests/setupSafety.test.ts` for sites: with the sites `home` and `office`, a profile switch, reset, demo load and restore leave a listed site active. The active site stays if no site has the new profile. Removing a site with a service or a device is refused with their number. A site that is used but missing from the saved list is listed again at start, and its services keep their site ID (FR-037)
+- [ ] T078 [US8] Add a failing test in `tests/setupSafety.test.ts` that reads `src/App.tsx`: `api.loadDemoScenario`, `api.resetWorkspace`, `api.restoreBackup` and `api.removeIntegration` are called only through the confirmation function (FR-036)
+
+### Implementation for User Story 8
+
+- [ ] T079 [US8] Create `server/backupInput.ts` with one function that checks a whole backup and reports the first broken entry, following `data-model.md` for `Backup file.integrations`, `Backup file.devices`, `Backup file.policies`, `Backup file.dnsInsights` and `Backup file.context.sites`. Reuse the small checks of `server/eventInput.ts` by exporting them (FR-035)
+- [ ] T080 [US8] Call the check in `restoreSanitizedBackup` in `server/openshieldStore.ts` before `runMaintenance`, so that no block is removed for a refused file. State in `README.md` that one broken entry refuses the whole file (FR-035, FR-029)
+- [ ] T081 [US8] Add one function in `server/openshieldStore.ts` that repairs the site list by section 22 of `research.md` and the rules in `data-model.md` for `Site`. Call it at start before the first save, and after a restore, reset, demo load and profile switch (FR-037)
+- [ ] T082 [US8] Choose the first site with the new profile in `updateContext`, and refuse the removal of a used site in `removeSite`, both in `server/openshieldStore.ts`, by the rules in `data-model.md` for `Site`. Describe both in `README.md` (FR-037, FR-029)
+- [ ] T083 [P] [US8] Ask with `window.confirm` through one function in `src/App.tsx` before demo load, reset, restore and service removal. Put the four questions in `src/i18n/locales/en.ts` and `src/i18n/locales/pt-BR.ts`. Those for demo load and reset name the saved passwords and stored events (FR-036, FR-029)
+
+**Checkpoint**: US8 is complete and can be tested alone
+
+---
+
+## Phase 5: User Story 2 - Only the right people and servers get access (Priority: P1)
 
 **Goal**: Access ends at once, read-only users only read, and secrets stay with their own destination.
 
@@ -109,17 +135,18 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 
 ---
 
-## Phase 5: User Story 3 - Each incident names the right attacker and router (Priority: P1)
+## Phase 6: User Story 3 - Each incident names the right attacker and router (Priority: P1)
 
 **Goal**: One incident per attacker and site, and a block goes to the right gateway.
 
-**Independent Test**: Run `npx vitest run tests/monitoringData.test.ts tests/openwrtAndSecondary.test.ts -t US3` and the Python tests.
+**Independent Test**: Run `npx vitest run tests/monitoringData.test.ts tests/openwrtAndSecondary.test.ts tests/firewallAdapter.test.ts -t US3` and the Python tests.
 
 ### Tests for User Story 3
 
 - [ ] T036 [US3] Add failing tests named `US3 ...` in `tests/monitoringData.test.ts`: with site A on screen, a block for an attack at site B contacts only the gateway of site B. Five addresses create five incidents, `203.0.113.1` does not join `203.0.113.10`, and the same private address at two sites stays separate. Real and simulated alerts stay separate, alerts without an address group by service, old mixed incidents get no new addresses, and severity rises. Blocking the access attempt of `203.0.113.1` does not use or contain the incident of `203.0.113.10` (FR-011, FR-012, FR-014)
 - [ ] T037 [P] [US3] Add failing tests named `US3 ...` in `tests/openwrtAndSecondary.test.ts` for log lines whose user name contains `from 198.51.100.1` or `client=198.51.100.1`, for SSH, web and ubus (FR-013)
 - [ ] T038 [P] [US3] Add the same failing log line tests in `node-fastapi/tests/test_app.py` (FR-013)
+- [ ] T084 [US3] Add failing tests named `US3 ...` for a site without a real gateway. In `tests/firewallAdapter.test.ts`, only gateways of the given site are selected, and all of them without a site. In `tests/monitoringData.test.ts`, proposing an action, approving one and blocking an access attempt return `NO_GATEWAY_AT_SITE` if only another site has a real gateway. No gateway is contacted, the incident and attempt keep their status, and an approval keeps waiting. If no site has a real gateway, the block is simulated. An approval whose incident is gone is refused (FR-031)
 
 ### Implementation for User Story 3
 
@@ -127,12 +154,13 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 - [ ] T040 [US3] Check that `resolveIncidentTargetIp` and `proposePolicyAction` in `server/openshieldStore.ts` use the incident's own address and site for `src-<address>` and `unknown-<service ID>`, and fix them if they do not. Replace the text search in `blockRouterAccessAttempt` with the matching rule of `server/correlator.ts`, as one shared function (FR-011, FR-012)
 - [ ] T041 [P] [US3] Use the last source address in each line in `server/adapters/openwrtAdapter.ts` (FR-013)
 - [ ] T042 [P] [US3] Use the last source address in each line in `node-fastapi/app.py` (FR-013)
+- [ ] T085 [US3] Return only gateways of the given site from `selectLiveGatewayAdapters` in `server/adapters/firewallAdapter.ts`. In `applyBlock` in `server/openshieldStore.ts`, refuse before anything is saved, by section 19 of `research.md` and the block replies in `contracts/http-api.md`. Refuse an approval without its incident in `approveL3Execution`. Add the code to the list of refusals in `README.md` (FR-031, FR-029)
 
 **Checkpoint**: US3 is complete and can be tested alone
 
 ---
 
-## Phase 6: User Story 4 - Each alert counts once, and none is lost (Priority: P2)
+## Phase 7: User Story 4 - Each alert counts once, and none is lost (Priority: P2)
 
 **Goal**: Old data is not counted again, messages are sent only on a change, and one bad event stops nothing.
 
@@ -161,27 +189,36 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 
 ---
 
-## Phase 7: User Story 5 - The screen shows only what was checked (Priority: P2)
+## Phase 8: User Story 5 - The screen shows only what was checked (Priority: P2)
 
-**Goal**: A status always comes from a real contact, and simulated data is labelled.
+**Goal**: A status always comes from a real contact, simulated data is labelled, and nothing on screen is guessed.
 
-**Independent Test**: Run `npx vitest run tests/monitoringData.test.ts -t US5`.
+**Independent Test**: Run `npx vitest run tests/monitoringData.test.ts tests/deviceHealth.test.ts tests/anomalyAlerts.test.ts tests/telemetryAnalytics.test.ts -t US5`, and the setup checks 4 and 5 in `quickstart.md`.
 
 ### Tests for User Story 5
 
 - [ ] T056 [US5] Add failing tests named `US5 ...` in `tests/monitoringData.test.ts`: status is `unchecked` for a new real service, after an address change, after a restore and after the simulated outage. The connection test succeeds for Pi-hole, AdGuard Home, OpenWrt and Ollama, and for a general service that answers with text. Sample events are always simulated and change no real device (FR-020, FR-021, FR-022)
+- [ ] T086 [P] [US5] Add failing tests named `US5 ...` in `tests/deviceHealth.test.ts`: an unavailable service at `192.168.1.10` does not change the device `192.168.1.1`, and a host name that is only part of another one does not match. The exact address and name still match, with a port and a path, and an invalid URL matches nothing (FR-033)
+- [ ] T087 [P] [US5] Add failing tests named `US5 ...` in `tests/anomalyAlerts.test.ts`: an alert from `203.0.113.1` does not lead to the incident of `203.0.113.10`, or to an incident of the same address at another site. It leads to the incident that contains it, or to that of its own address and site (FR-033)
+- [ ] T088 [P] [US5] Add a failing test named `US5 ...` in `tests/telemetryAnalytics.test.ts` that the summary and its time slots have no traffic volume, and that drops, blocked queries and latency keep their values. Remove the old volume checks (FR-032)
+- [ ] T089 [US5] Add a failing test named `US5 ...` in `tests/monitoringData.test.ts` that saved and sent values of the two removed AI settings do not appear in the workspace, and that the risk limit and the low severity option still work (FR-034)
 
 ### Implementation for User Story 5
 
 - [ ] T058 [US5] Set the status in `server/openshieldStore.ts` by the status changes in `data-model.md` for `Integration.status`, and explain "not checked" in `README.md` (FR-020, FR-029)
 - [ ] T059 [US5] Make `testAndSwitchIntegrationMode` in `server/openshieldStore.ts` run the normal sync, and accept a successful non-JSON answer for services without their own sync function (FR-021)
 - [ ] T060 [US5] Always store events from `POST /api/v1/simulator/ingest-event` in `server.ts` with `Event.dataSource` as defined in `data-model.md`, without a real device ID. Use that route for both sample buttons in `src/App.tsx`, and remove the unused ingest call from `src/lib/api.ts` (FR-022)
+- [ ] T090 [US5] Move `normalizeIp` to `src/lib/ip.ts`, and use it in `src/lib/anomalyAlerts.ts`, `src/lib/securityTimeline.ts` and `src/lib/deviceHealth.ts`. Then delete `src/lib/geoThreatAnalytics.ts`, `src/components/OverviewGeoThreatMapCard.tsx`, `tests/geoThreatAnalytics.test.ts`, the card in `src/components/OverviewView.tsx` and the `geoThreatMap` texts in `src/i18n/locales/en.ts` and `src/i18n/locales/pt-BR.ts` (FR-032)
+- [ ] T091 [US5] Compare the exact host of the service URL in `findMatchedAdapter` in `src/lib/deviceHealth.ts` (FR-033)
+- [ ] T092 [US5] Replace the text search in `findLinkedIncident` in `src/lib/anomalyAlerts.ts` with the site and device ID, by section 24 of `research.md` (FR-033)
+- [ ] T093 [US5] Remove traffic volumes from `src/lib/telemetryAnalytics.ts`, and the volume chart and its two totals from `src/components/OverviewTelemetryDashboard.tsx`. Rename the card, say that it uses only the latest stored events, and remove unused texts in `src/i18n/locales/en.ts` and `src/i18n/locales/pt-BR.ts` (FR-032, FR-029)
+- [ ] T094 [US5] Remove the two settings named under `AI sensitivity` in `data-model.md` from `src/types/openshield.ts`, `server/openshieldStore.ts`, `src/components/IncidentsAiView.tsx`, `src/i18n/locales/en.ts` and `src/i18n/locales/pt-BR.ts`. Drop saved values at start, and remove them from the audit text (FR-034, FR-029)
 
 **Checkpoint**: US5 is complete and can be tested alone
 
 ---
 
-## Phase 8: User Story 6 - The server stays responsive and its data stays bounded (Priority: P2)
+## Phase 9: User Story 6 - The server stays responsive and its data stays bounded (Priority: P2)
 
 **Goal**: Stored data has limits. The batch and login parts of this story are in T004-T009 and T030-T032.
 
@@ -203,7 +240,7 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 
 ---
 
-## Phase 9: User Story 7 - Installs are repeatable and the code is easier to maintain (Priority: P3)
+## Phase 10: User Story 7 - Installs are repeatable and the code is easier to maintain (Priority: P3)
 
 **Goal**: Docker uses the tested versions, and local AI works on small servers.
 
@@ -211,13 +248,13 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 
 ### Tests for User Story 7
 
-- [ ] T067 [P] [US7] Add failing tests named `US7 ...` in `tests/deploymentSafety.test.ts`: both Docker stages copy `package-lock.json` and use `npm ci`, only one lock file exists, and `autoprefixer` and `esbuild` are not direct packages (FR-026, FR-028)
+- [ ] T067 [P] [US7] Add failing tests named `US7 ...` in `tests/deploymentSafety.test.ts`: both Docker stages copy `package-lock.json` and use `npm ci`, only one lock file exists, and the second stage uses `--omit=dev`. `dependencies` contains exactly `@google/genai`, `dotenv`, `express` and `nodemailer`. `autoprefixer`, `esbuild`, `motion`, `d3-geo`, `topojson-client`, `world-atlas` and their type packages are not direct packages (FR-026, FR-028, FR-032)
 - [ ] T068 [P] [US7] Add a failing test named `US7 ...` in `tests/openwrtAndSecondary.test.ts`, with fake timers, that a local AI answer after 60 seconds is accepted while other requests keep the 15-second limit (FR-027)
 
 ### Implementation for User Story 7
 
 - [ ] T069 [P] [US7] Use `npm ci` with the lock file in both stages of `Dockerfile`, delete `bun.lock` and its line in `.dockerignore`, and remove bun from `README.md` (FR-026, FR-029)
-- [ ] T070 [P] [US7] Remove `autoprefixer` and `esbuild` from `package.json` and `package-lock.json` with `npm uninstall` (FR-028)
+- [ ] T070 [US7] Remove `autoprefixer`, `esbuild`, `motion`, `d3-geo`, `topojson-client`, `world-atlas`, `@types/d3-geo` and `@types/topojson-client` from `package.json` and `package-lock.json` with `npm uninstall`. Move all other packages except `@google/genai`, `dotenv`, `express` and `nodemailer` to `devDependencies`. Remove the `motion` group from `vite.config.ts`, and keep the `d3-` pattern there, because the charts use it. State in `README.md` that building needs the development packages (FR-026, FR-028, FR-029)
 - [ ] T071 [US7] Allow 120 seconds for the local AI call in `server/adapters/ollamaAdapter.ts` through an explicit longer limit in `server/adapters/httpClient.ts` (FR-027)
 - [ ] T072 [P] [US7] Remove finished items from `PLAN.md` and add the open items under "Out of Scope" in `spec.md`. Then mark T053 as done in `specs/001-harden-security-containment/tasks.md` (FR-029)
 
@@ -225,10 +262,10 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 
 ---
 
-## Phase 10: Polish & Cross-Cutting Concerns
+## Phase 11: Polish & Cross-Cutting Concerns
 
 - [ ] T073 Review `README.md` against every item in the Rollout Notes of `specs/002-trustworthy-monitoring-data/plan.md`, and add what is missing (FR-029)
-- [ ] T074 Run every check in `specs/002-trustworthy-monitoring-data/quickstart.md`, including the dashboard checks in two browsers, and confirm that findings 1-17 each have a check (FR-030, SC-001 to SC-006, SC-008)
+- [ ] T074 Run every check in `specs/002-trustworthy-monitoring-data/quickstart.md`, including the dashboard checks in two browsers, and confirm that findings 1-17 and 19-28 each have a check (FR-030, SC-001 to SC-006, SC-008 to SC-010)
 - [ ] T075 Measure a batch of 500 events and the response time during 100 wrong logins on the audit machine, and record both in `specs/002-trustworthy-monitoring-data/quickstart.md`. Automated tests check the number of saves instead, because CI speed varies (SC-007)
 
 ---
@@ -237,42 +274,47 @@ Tests use temporary databases, stubbed `fetch` and documentation addresses. They
 
 ```text
 Setup (T001) ──> Foundational (T057, T002-T009) ──> US1 second part, US3, US4, US5, US6
-US1 first part (T010-T015), US2 and US7 need no earlier phase
+US1 first part (T010-T015), US2 and US8 need no earlier phase
 US4 (T048) ──> US6 (T063)
 US2 (T026) ──> US7 (T071)
+US3 (T039) ──> US5 (T092)
+US5 (T090) ──> US7 (T070)
 All stories ──> Polish
 ```
 
 - **US1**: T010-T015 can start at once. T016-T020 need Phase 2. T017 comes before T018, so that simulated data is never summed.
+- **US8**: Needs no other story, and comes before any release. T079 before T080. T081 before T082.
 - **US2**: T026 before T027. T028 before T029. T030 and T031 before T032.
-- **US3**: Needs Phase 2. T039 before T040.
+- **US3**: Needs Phase 2. T039 before T040. T085 needs no other task of this story.
 - **US4**: Needs Phase 2. T043 before T049. T047-T052 before T053. Release it after US3, because stable IDs do not repair wrong grouping.
-- **US5**: Needs Phase 2. T058 before T059. T060 also needs T033, which changes the same route.
+- **US5**: Needs Phase 2. T058 before T059. T060 also needs T033, which changes the same route. T090 comes before T091 and T092, which use `src/lib/ip.ts`. T092 also needs the incident IDs of T039.
 - **US6**: T063 needs T048. Otherwise cleanup makes old alerts count again.
-- **US7**: T071 needs T026.
+- **US7**: T071 needs T026. T070 needs T090, because the map code uses three of the packages. The rest needs no earlier phase.
 - Within each story, tests come first and must fail before the implementation.
 
 Most store tasks change `server/openshieldStore.ts`. Do those one after another, even in different stories. The same applies to `tests/monitoringData.test.ts`, `server.ts` and `README.md`.
 
-T057 was moved to Phase 2 after the IDs were assigned and keeps its number. Follow the order in this file.
+Finished tasks keep their numbers. T057 was moved to Phase 2, and T076-T094 were added after the second audit, so IDs are not in order. Follow the order in this file.
 
 ## Parallel Examples
 
 ```text
 Foundational: T003, T004 and T057
 US1: T020 with T018
+US8: T083 with T079
 US2: T021, T022 and T025; then T026, T028 and T030
 US3: T036, T037 and T038; then T039, T041 and T042
 US4: T044 with T045
+US5: T086, T087 and T088
 US6: T061 with T062; then T063 with T065
-US7: T067 with T068; then T069, T070 and T072
+US7: T067 with T068; then T069 and T072
 ```
 
 ## Implementation Strategy
 
-1. **Urgent release**: T010-T015. They are small, and they stop the Pi-hole lockout and the wrong AdGuard Home numbers.
-2. **MVP**: Phase 1, Phase 2 and the rest of US1.
-3. **Security**: US2, then US3. Keep cloud AI off until T035 is done. With two sites, check the gateway of each block until T039 is done.
+1. **MVP (done)**: Phase 1, Phase 2 and US1.
+2. **Before any release**: US8. Until it is done, do not restore a backup file that was edited by hand.
+3. **Security**: US2, then US3. Keep cloud AI off until T035 is done. With two sites, check the gateway of each block until T039 and T085 are done.
 4. **Reliable alerts**: US4, US5 and US6, in that order.
 5. **Maintenance**: US7 and Polish.
 

@@ -89,6 +89,36 @@ At the first start after the upgrade:
 
 Two alerts belong together only if `siteId`, `deviceId` and `dataSource` are equal and the incident is `open` or `investigating`.
 
+## Site
+
+| Rule | Detail |
+|---|---|
+| Active site | `context.activeSiteId` is always the ID of a listed site |
+| Use | Every `siteId` of a service or device is the ID of a listed site. A missing one is added with its ID as name and the profile `business` |
+| Removal | Refused while a service or device uses the site, in addition to today's rules |
+| Profile switch | The first site with the new profile becomes active. If there is none, the active site stays |
+
+## Backup file
+
+The version stays `openshield.backup.v1`. The whole file is refused if one rule fails. The message names the list, the position and the field.
+
+| Part | Rule |
+|---|---|
+| `integrations`, `devices` | Required lists |
+| `policies`, `dnsInsights`, `context.sites` | Optional lists |
+| Every entry | An object with a text `id` that is not empty and is unique in its list |
+| Service | Text `name`, `kind`, `domain` and `siteId`. `mode` is `mock` or `live`. `liveEndpointUrl` is text and may be empty |
+| Device | Text `hostname`, `ip` and `siteId`. `riskScore` is a finite number |
+| DNS entry | Text `domain`, `deviceId` and `deviceHostname`. `queriesCount` and `blockedCount` are finite numbers of 0 or more. `readings` is an object if present |
+| Policy | Text `name` and `eventPattern`. `maxAutonomyLevel` is `L0`, `L1`, `L2` or `L3`. `defaultTtlSeconds` is a finite number above 0 |
+| Site | Text `name` |
+
+Text may be empty unless the rule says otherwise. The rules under Site are applied after the restore.
+
+## AI sensitivity
+
+`dnsBurstThresholdPerMin` and `latencySpikeFactor` are removed. Saved values are ignored. `preset`, `minRiskScoreAlert` and `flagLowSeverityEvents` stay.
+
 ## Session cookie
 
 Signed as today. Content: user name, role, expiry and `version`.
