@@ -46,7 +46,8 @@ function send(
       },
     );
     req.on('error', reject);
-    req.end(method === 'GET' ? undefined : payload);
+    // Node sends a DELETE body without a length, which the server cannot parse.
+    req.end(method === 'GET' || method === 'DELETE' ? undefined : payload);
   });
 }
 
@@ -337,6 +338,18 @@ describe('block refusals', () => {
           await send(server, 'POST', `/api/v1/router-access/${id}/block`),
         ];
         expect(replies.map((r) => [r.status, r.json.code])).toEqual(Array(3).fill([409, code]));
+      }
+
+      // The gateway is unreachable, so maintenance cannot confirm that the old block is gone.
+      for (const [method, route, body] of [
+        ['POST', '/api/v1/workspace/reset'],
+        ['POST', '/api/v1/workspace/load-demo'],
+        ['DELETE', '/api/v1/integrations/gw'],
+        ['PATCH', '/api/v1/integrations/gw/config', { clearSecret: true }],
+        ['PATCH', '/api/v1/integrations/gw/mode', { mode: 'mock' }],
+      ] as Array<[string, string, unknown?]>) {
+        const reply = await send(server, method, route, body);
+        expect([route, reply.status, reply.json.code, reply.json.blockIds]).toEqual([route, 409, 'BLOCK_OUTSTANDING', ['old']]);
       }
     } finally {
       await server.stop();

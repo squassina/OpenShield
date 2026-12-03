@@ -132,14 +132,14 @@ description: "Task list for security and containment safety hardening"
 
 ### Tests for User Story 4
 
-- [ ] T036 [P] [US4] Add failing tests in `tests/containmentSafety.test.ts` for reset, demo load, restore, gateway and DNS server removal, switch to mock, credential clearing and destination change with outstanding blocks, a new block requested during maintenance, and every manual DNS change result in `contracts/http-api.md` (FR-011, FR-024)
+- [X] T036 [P] [US4] Add failing tests in `tests/containmentSafety.test.ts` for reset, demo load, restore, gateway and DNS server removal, switch to mock, credential clearing and destination change with outstanding blocks, a new block requested during maintenance, and every manual DNS change result in `contracts/http-api.md` (FR-011, FR-024)
 
 ### Implementation for User Story 4
 
-- [ ] T037 [US4] Add a shared maintenance guard in `server/openshieldStore.ts` that checks permissions and input first, tries to remove affected blocks, and throws with their IDs if any remain. Prevent new blocks on affected gateways and DNS servers until the maintenance action finishes (FR-011)
-- [ ] T038 [US4] Call the guard before any change in `resetWorkspace`, `loadDemoScenario`, `restoreSanitizedBackup`, `removeIntegration`, `updateIntegrationConfig` and `testAndSwitchIntegrationMode` in `server/openshieldStore.ts`. Make the methods and their tests asynchronous where needed (FR-011)
-- [ ] T039 [US4] In `addDnsInsight` and `updateDnsListStatus` in `server/openshieldStore.ts`, refuse a domain with an outstanding block and refuse new blocks while the kill switch is active, before any DNS call, and return the results from `contracts/http-api.md` in `server.ts` (FR-024)
-- [ ] T040 [US4] Await the changed methods and return maintenance errors in `server.ts` as defined in `contracts/http-api.md`. Document the maintenance rules in `README.md` in the same change (FR-011)
+- [X] T037 [US4] Add a shared maintenance guard in `server/openshieldStore.ts` that checks permissions and input first, tries to remove affected blocks, and throws with their IDs if any remain. Prevent new blocks on affected gateways and DNS servers until the maintenance action finishes (FR-011)
+- [X] T038 [US4] Call the guard before any change in `resetWorkspace`, `loadDemoScenario`, `restoreSanitizedBackup`, `removeIntegration`, `updateIntegrationConfig` and `testAndSwitchIntegrationMode` in `server/openshieldStore.ts`. Make the methods and their tests asynchronous where needed (FR-011)
+- [X] T039 [US4] In `addDnsInsight` and `updateDnsListStatus` in `server/openshieldStore.ts`, refuse a domain with an outstanding block and refuse new blocks while the kill switch is active, before any DNS call, and return the results from `contracts/http-api.md` in `server.ts` (FR-024)
+- [X] T040 [US4] Await the changed methods and return maintenance errors in `server.ts` as defined in `contracts/http-api.md`. Document the maintenance rules in `README.md` in the same change (FR-011)
 
 **Checkpoint**: Every maintenance path either removes blocks or changes nothing
 

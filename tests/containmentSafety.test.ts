@@ -751,3 +751,130 @@ describe('a new block', () => {
     expect(first(store).status).toBe('aborted_kill_switch');
   });
 });
+
+describe('maintenance with an outstanding block', () => {
+  type Change = (store: OpenShieldStore, id: string) => unknown;
+  const changes: Array<[string, Change]> = [
+    ['reset', (store) => store.resetWorkspace()],
+    ['demo load', (store) => store.loadDemoScenario()],
+    ['restore', (store) => store.restoreSanitizedBackup({ ...store.exportSanitizedBackup(), integrations: [] })],
+    ['service removal', (store, id) => store.removeIntegration(id)],
+    ['switch to mock', (store, id) => store.testAndSwitchIntegrationMode(id, 'mock')],
+    ['switch to mock in the settings', (store, id) => store.updateIntegrationConfig(id, { mode: 'mock' })],
+    ['credential clearing', (store, id) => store.updateIntegrationConfig(id, { clearSecret: true })],
+    [
+      'destination change',
+      (store, id) => store.updateIntegrationConfig(id, { name: 'new', liveEndpointUrl: 'http://other.test' }),
+    ],
+    [
+      'destination change in the live test',
+      (store, id) => store.testAndSwitchIntegrationMode(id, 'live', 'http://other.test'),
+    ],
+  ];
+
+  describe.each(kinds)('%s', (_kind, adapter, addTarget, makeBlock) => {
+    it.each(changes)('%s changes nothing while the target is offline', async (_name, change) => {
+      const target = addTarget();
+      target.mode = 'offline';
+      const store = startWith([adapter], [makeBlock()]);
+      const before = store.getState();
+
+      await expect((async () => change(store, adapter.id))()).rejects.toMatchObject({
+        code: 'BLOCK_OUTSTANDING',
+        status: 409,
+        blockIds: ['act-1'],
+      });
+      const after = store.getState();
+      expect(after.integrations).toEqual(before.integrations);
+      expect(after.devices).toEqual(before.devices);
+      expect(after.executions[0].status).toBe('removal_pending');
+      expect(persistence.getServiceCredential(adapter.id)?.secret).toBe('secret');
+
+      // The refusal does not stop later blocks or maintenance.
+      target.mode = 'online';
+      await change(store, adapter.id);
+      expect(target.nftRules ?? []).toEqual([]);
+      expect(target.adguardRules).toEqual([]);
+      expect(store.getState().integrations).not.toEqual(before.integrations);
+    });
+  });
+
+  it('checks the input before it removes a block', async () => {
+    const gateway = addOpenWrt();
+    const store = startWith([OPENWRT], [block({ gatewayResults: [result('gw-a')] })]);
+    const invalid: Array<() => unknown> = [
+      () => store.restoreSanitizedBackup({ version: 'other' }),
+      () => store.removeIntegration('missing'),
+      () => store.updateIntegrationConfig('gw-a', { name: 'new', mode: 'live', liveEndpointUrl: 'ftp://other.test' }),
+      () => store.testAndSwitchIntegrationMode('gw-a', 'live', 'ftp://other.test'),
+    ];
+    for (const run of invalid) await expect((async () => run())()).rejects.toThrow();
+    expect(gateway.calls).toEqual([]);
+    expect(get(store).status).toBe('verified');
+    expect(store.getState().integrations[0]).toMatchObject({ name: 'gw-a', liveEndpointUrl: OPENWRT.liveEndpointUrl });
+  });
+
+  it('does not touch blocks that the change cannot affect', async () => {
+    const gateway = addOpenWrt();
+    const store = startWith([OPENWRT, ADGUARD], [block({ gatewayResults: [result('gw-a')] })]);
+    await store.updateIntegrationConfig('gw-a', { name: 'renamed', liveEndpointUrl: 'http://openwrt.test/ubus/' });
+    await store.removeIntegration('dns-a');
+    expect(gateway.calls).toEqual([]);
+    expect(get(store).status).toBe('verified');
+  });
+
+  it('refuses a new block until the change is finished', async () => {
+    const gateway = addOpenWrt();
+    const store = startForNewBlock([OPENWRT], {
+      executions: [block({ targetIp: '203.0.113.99', gatewayResults: [result('gw-a')] })],
+    });
+    gateway.nftRules![0].ip = '203.0.113.99';
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      await held;
+      return network.fetch(url, init);
+    });
+    const removal = store.removeIntegration('gw-a');
+    await expect(propose(store)).rejects.toThrow(/manutenção/i);
+    release();
+    await removal;
+    expect(gateway.nftRules).toEqual([]);
+    expect(store.getState().integrations).toEqual([]);
+  });
+
+  it('stops a new block that was still being checked when the change ran', async () => {
+    const gateway = newGateway();
+    const store = startForNewBlock([OPENWRT]);
+    const pending = propose(store);
+    await store.updateIntegrationConfig('gw-a', { liveEndpointUrl: 'http://other.test' });
+    await expect(pending).rejects.toThrow(/manutenção/i);
+    expect(gateway.calls).toEqual([]);
+    expect(store.getState().executions).toEqual([]);
+  });
+});
+
+describe('a manual DNS change', () => {
+  const manual: Array<[string, (store: OpenShieldStore, listStatus: 'blocked' | 'allowed') => Promise<unknown>]> = [
+    ['add', (store, listStatus) => store.addDnsInsight({ domain: DOMAIN.toUpperCase(), listStatus })],
+    ['update', (store, listStatus) => store.updateDnsListStatus('ins-1', listStatus)],
+  ];
+
+  it.each(manual)('is refused for a domain with an outstanding block (%s)', async (_name, run) => {
+    const server = addAdguard();
+    const store = startWith([ADGUARD], [dnsBlock({ gatewayResults: [result('dns-a', 'applied', true)] })]);
+    await expect(run(store, 'allowed')).rejects.toEqual(code('BLOCK_OUTSTANDING'));
+    expect(server.calls).toEqual([]);
+    expect(store.getState().dnsInsights[0].listStatus).toBe('blocked');
+  });
+
+  it.each(manual)('cannot block while the kill switch is active, but can allow (%s)', async (_name, run) => {
+    const server = addAdguard([]);
+    const store = startWith([ADGUARD], []);
+    await store.triggerKillSwitch(true);
+    await expect(run(store, 'blocked')).rejects.toMatchObject({ status: 403 });
+    expect(server.calls).toEqual([]);
+    await run(store, 'allowed');
+    expect(server.adguardRules).toEqual([`@@||${DOMAIN}^`]);
+  });
+});

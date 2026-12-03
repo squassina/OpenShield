@@ -72,6 +72,7 @@ import { correlateEventIntoIncidents } from './correlator.ts';
 import { OpenShieldError } from './errors.ts';
 import { buildSanitizedContext, runSanitizedCloudInvestigation } from './geminiSanitizer.ts';
 import { deliverNotification, type AlertDispatchPayload } from './notifier.ts';
+import { isSameDestination } from './credentials.ts';
 import { SqlitePersistence } from './persistence.ts';
 import { assertNotProtected } from './protectedAddresses.ts';
 
@@ -123,6 +124,8 @@ export class OpenShieldStore {
   private removalsInFlight = new Map<string, Promise<void>>();
   private appliesInFlight = new Set<{ executionId: string }>();
   private reservedTargets = new Set<string>();
+  private maintenanceActive = false;
+  private maintenanceRuns = 0;
   private authContextStorage = new AsyncLocalStorage<{ username: string; role: SimulatedRole }>();
 
   constructor(persistence?: SqlitePersistence) {
@@ -510,6 +513,56 @@ export class OpenShieldStore {
     );
   }
 
+  /**
+   * Runs a change that could leave a rule behind, after the affected blocks are confirmed removed.
+   * If one remains, it throws and changes nothing. The caller checks permissions and input first.
+   */
+  private async runMaintenance<T>(serviceId: string | undefined, change: () => T): Promise<T> {
+    if (this.maintenanceActive) {
+      throw new Error('Outra manutenção está em andamento. Tente novamente em alguns segundos.');
+    }
+    const affected = this.listOutstandingBlocks({ serviceId });
+    if (affected.length > 0) {
+      this.maintenanceActive = true;
+      try {
+        const by = this.currentActor();
+        for (const exec of affected) this.beginRemoval(exec, 'rolled_back', by);
+        this.notify();
+        await Promise.all(affected.map((exec) => this.attemptRemoval(exec.id, by)));
+      } finally {
+        this.maintenanceActive = false;
+      }
+      const remaining = this.listOutstandingBlocks({ serviceId });
+      if (remaining.length > 0) {
+        throw new OpenShieldError(
+          'BLOCK_OUTSTANDING',
+          409,
+          `Nada foi alterado: a remoção de ${remaining.length} bloqueio(s) ainda não foi confirmada ` +
+            `(${remaining.map((e) => e.targetLabel).join(', ')}). Tente novamente ou encerre-os em Execuções.`,
+          remaining.map((e) => e.id),
+        );
+      }
+    }
+    // Blocks that are still being checked compare this number before they are applied.
+    this.maintenanceRuns += 1;
+    return change();
+  }
+
+  private assertManualDnsChange(domain: string, listStatus: DnsInsight['listStatus']): void {
+    const outstanding = this.listOutstandingBlocks({ domain }).map((e) => e.id);
+    if (outstanding.length > 0) {
+      throw new OpenShieldError(
+        'BLOCK_OUTSTANDING',
+        409,
+        `"${domain}" tem um bloqueio temporário em andamento. Encerre-o antes de alterar a lista.`,
+        outstanding,
+      );
+    }
+    if (listStatus === 'blocked' && this.state.context.killSwitchActive) {
+      throw new OpenShieldError('KILL_SWITCH_ACTIVE', 403, 'Kill Switch ativo: novos bloqueios DNS estão suspensos.');
+    }
+  }
+
   /** Older versions did not record targets, so every live one may have the rule. */
   private recordTargetsOfOlderBlock(exec: ActionExecution): void {
     let targets: IntegrationAdapter[] = [];
@@ -757,6 +810,7 @@ export class OpenShieldStore {
     }
 
     if (!dns) assertValidIp(exec.targetIp ?? '');
+    const { maintenanceRuns } = this;
     const target = dns ? { domain: exec.targetDomain } : { ip: exec.targetIp };
     const key = dns ? `domain:${exec.targetDomain?.trim().toLowerCase()}` : `ip:${canonicalIp(exec.targetIp ?? '')}`;
     const outstanding = this.listOutstandingBlocks(target).map((e) => e.id);
@@ -780,6 +834,9 @@ export class OpenShieldStore {
         if (!isNew && (exec.status !== 'awaiting_approval' || !this.state.executions.includes(exec))) {
           throw new Error('A execução não está mais aguardando aprovação.');
         }
+      }
+      if (this.maintenanceActive || this.maintenanceRuns !== maintenanceRuns) {
+        throw new Error('Bloqueio não aplicado: há uma manutenção de serviços em andamento. Tente novamente.');
       }
       save({
         ...start(),
@@ -1113,7 +1170,7 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  updateIntegrationConfig(
+  async updateIntegrationConfig(
     id: string,
     patch: {
       name?: string;
@@ -1126,12 +1183,28 @@ export class OpenShieldStore {
       secret?: string;
       clearSecret?: boolean;
     },
-  ): WorkspaceState {
+  ): Promise<WorkspaceState> {
     this.assertCanMutate('operator');
     const adapter = this.state.integrations.find((item) => item.id === id);
     if (!adapter) {
       throw new Error(`Serviço "${id}" não encontrado.`);
     }
+    const url = patch.liveEndpointUrl?.trim() ?? adapter.liveEndpointUrl;
+    if (patch.mode === 'live' && !/^https?:\/\//i.test(url)) {
+      throw new Error('Preencha uma URL HTTP/HTTPS válida antes de salvar o serviço em modo API Real.');
+    }
+    const apply = () => this.applyIntegrationConfig(adapter, patch);
+    const losesAccess =
+      patch.clearSecret ||
+      !isSameDestination(adapter.liveEndpointUrl, url) ||
+      (adapter.mode === 'live' && patch.mode !== undefined && patch.mode !== 'live');
+    return losesAccess ? this.runMaintenance(id, apply) : apply();
+  }
+
+  private applyIntegrationConfig(
+    adapter: IntegrationAdapter,
+    patch: Parameters<OpenShieldStore['updateIntegrationConfig']>[1],
+  ): WorkspaceState {
 
     if (patch.name !== undefined && patch.name.trim()) {
       adapter.name = patch.name.trim();
@@ -1142,12 +1215,7 @@ export class OpenShieldStore {
     if (patch.siteId !== undefined && patch.siteId.trim()) {
       adapter.siteId = patch.siteId.trim();
     }
-    if (patch.mode !== undefined) {
-      if (patch.mode === 'live' && (!adapter.liveEndpointUrl || !/^https?:\/\//i.test(adapter.liveEndpointUrl))) {
-        throw new Error('Preencha uma URL HTTP/HTTPS válida antes de salvar o serviço em modo API Real.');
-      }
-      adapter.mode = patch.mode;
-    }
+    if (patch.mode !== undefined) adapter.mode = patch.mode;
     if (patch.modelName !== undefined) {
       adapter.modelName = patch.modelName.trim() || undefined;
     }
@@ -1194,13 +1262,18 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  removeIntegration(id: string): WorkspaceState {
+  async removeIntegration(id: string): Promise<WorkspaceState> {
     this.assertCanMutate('operator');
-    const idx = this.state.integrations.findIndex((i) => i.id === id);
-    if (idx < 0) {
+    const removed = this.state.integrations.find((i) => i.id === id);
+    if (!removed) {
       throw new Error(`Serviço "${id}" não encontrado.`);
     }
-    const [removed] = this.state.integrations.splice(idx, 1);
+    return this.runMaintenance(id, () => this.deleteIntegration(removed));
+  }
+
+  private deleteIntegration(removed: IntegrationAdapter): WorkspaceState {
+    const { id } = removed;
+    this.state.integrations = this.state.integrations.filter((i) => i !== removed);
     this.persistence.deleteServiceCredential(id);
     this.addAudit({
       eventType: 'integration.removed',
@@ -1225,12 +1298,21 @@ export class OpenShieldStore {
       throw new Error(`Integração "${id}" não encontrada.`);
     }
 
-    if (liveEndpointUrl !== undefined) {
-      adapter.liveEndpointUrl = liveEndpointUrl.trim();
+    const url = liveEndpointUrl?.trim() ?? adapter.liveEndpointUrl;
+    if (mode !== 'mock' && !/^https?:\/\//i.test(url)) {
+      throw new Error('Configure uma URL HTTP/HTTPS válida na página Configurações antes de ativar API Real.');
+    }
+    const applyUrl = () => {
+      adapter.liveEndpointUrl = url;
+      if (mode === 'mock') adapter.mode = 'mock';
+    };
+    if (!isSameDestination(adapter.liveEndpointUrl, url) || (adapter.mode === 'live' && mode === 'mock')) {
+      await this.runMaintenance(id, applyUrl);
+    } else {
+      applyUrl();
     }
 
     if (mode === 'mock') {
-      adapter.mode = 'mock';
       adapter.status = this.state.context.nodeAvailable ? 'connected' : 'stale';
       adapter.lastHeartbeatAt = new Date().toISOString();
       adapter.lastLiveCheckMessage = 'Operando via simulador determinístico de contratos v1.';
@@ -1244,11 +1326,6 @@ export class OpenShieldStore {
       });
       this.notify();
       return { state: this.getState(), diagnostic: adapter.lastLiveCheckMessage };
-    }
-
-    const url = adapter.liveEndpointUrl;
-    if (!url || !/^https?:\/\//i.test(url)) {
-      throw new Error('Configure uma URL HTTP/HTTPS válida na página Configurações antes de ativar API Real.');
     }
 
     const startedAt = Date.now();
@@ -2915,6 +2992,7 @@ export class OpenShieldStore {
           : 'Serviço Local');
     const hostname = input.deviceHostname?.trim() || 'manual-lan';
 
+    this.assertManualDnsChange(normalized, listStatus);
     let syncNotes: string[] = [];
     if (listStatus !== 'monitored') {
       const liveDnsAdapters = this.state.integrations.filter(
@@ -2983,6 +3061,7 @@ export class OpenShieldStore {
       throw new Error('Domínio DNS não encontrado.');
     }
 
+    this.assertManualDnsChange(item.domain, listStatus);
     const liveDnsAdapters = this.state.integrations.filter(
       (a) => a.domain === 'dns' && a.mode === 'live',
     );
@@ -3899,7 +3978,7 @@ export class OpenShieldStore {
     };
   }
 
-  restoreSanitizedBackup(payload: {
+  async restoreSanitizedBackup(payload: {
     version?: string;
     context?: {
       profile?: OperatingContext['profile'];
@@ -3912,7 +3991,7 @@ export class OpenShieldStore {
     devices?: NetworkDevice[];
     policies?: PolicyRule[];
     dnsInsights?: DnsInsight[];
-  }): WorkspaceState {
+  }): Promise<WorkspaceState> {
     this.assertCanMutate('admin');
     if (payload.version !== 'openshield.backup.v1') {
       throw new Error('Arquivo de backup inválido: versão esperada openshield.backup.v1.');
@@ -3920,6 +3999,10 @@ export class OpenShieldStore {
     if (!Array.isArray(payload.integrations) || !Array.isArray(payload.devices)) {
       throw new Error('Estrutura de backup inválida: listas de integrações e dispositivos ausentes.');
     }
+    return this.runMaintenance(undefined, () => this.applyBackup(payload));
+  }
+
+  private applyBackup(payload: Parameters<OpenShieldStore['restoreSanitizedBackup']>[0]): WorkspaceState {
 
     if (payload.context?.sites && payload.context.sites.length > 0) {
       this.state.context.sites = payload.context.sites.map((s) => ({
@@ -3940,7 +4023,7 @@ export class OpenShieldStore {
       this.state.context.cloudAiOptIn = payload.context.cloudAiOptIn;
     }
 
-    this.state.integrations = payload.integrations.map((raw) => {
+    this.state.integrations = (payload.integrations ?? []).map((raw) => {
       const sanitized: Record<string, unknown> = { ...raw };
       delete sanitized.secret;
       delete sanitized.password;
@@ -3951,7 +4034,7 @@ export class OpenShieldStore {
       return sanitized as unknown as IntegrationAdapter;
     });
 
-    this.state.devices = structuredClone(payload.devices);
+    this.state.devices = structuredClone(payload.devices ?? []);
     if (Array.isArray(payload.policies) && payload.policies.length > 0) {
       this.state.policies = structuredClone(payload.policies);
     }
@@ -3971,8 +4054,12 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  loadDemoScenario(): WorkspaceState {
+  async loadDemoScenario(): Promise<WorkspaceState> {
     this.assertCanMutate('operator');
+    return this.runMaintenance(undefined, () => this.applyLoadDemoScenario());
+  }
+
+  private applyLoadDemoScenario(): WorkspaceState {
     this.persistence.clearAllCredentials();
     this.persistence.clearEventsStore();
     const demo = this.createDemoState();
@@ -3995,8 +4082,12 @@ export class OpenShieldStore {
     return this.getState();
   }
 
-  resetWorkspace(): WorkspaceState {
+  async resetWorkspace(): Promise<WorkspaceState> {
     this.assertCanMutate('operator');
+    return this.runMaintenance(undefined, () => this.applyResetWorkspace());
+  }
+
+  private applyResetWorkspace(): WorkspaceState {
     this.persistence.clearAllCredentials();
     this.persistence.clearEventsStore();
     const clean = this.createInitialState();

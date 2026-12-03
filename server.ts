@@ -505,11 +505,11 @@ app.patch('/api/v1/integrations/:id/mode', async (req, res) => {
     const result = await store.testAndSwitchIntegrationMode(req.params.id, mode, liveEndpointUrl);
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao alternar modo.' });
+    sendError(res, err, 400, 'Falha ao alternar modo.');
   }
 });
 
-app.patch('/api/v1/integrations/:id/config', (req, res) => {
+app.patch('/api/v1/integrations/:id/config', async (req, res) => {
   try {
     const body = req.body as {
       name?: string;
@@ -522,19 +522,19 @@ app.patch('/api/v1/integrations/:id/config', (req, res) => {
       secret?: string;
       clearSecret?: boolean;
     };
-    const state = store.updateIntegrationConfig(req.params.id, body);
+    const state = await store.updateIntegrationConfig(req.params.id, body);
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao salvar configuração.' });
+    sendError(res, err, 400, 'Falha ao salvar configuração.');
   }
 });
 
-app.delete('/api/v1/integrations/:id', (req, res) => {
+app.delete('/api/v1/integrations/:id', async (req, res) => {
   try {
-    const state = store.removeIntegration(req.params.id);
+    const state = await store.removeIntegration(req.params.id);
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao remover serviço.' });
+    sendError(res, err, 400, 'Falha ao remover serviço.');
   }
 });
 
@@ -625,21 +625,21 @@ app.delete('/api/v1/devices/:id', (req, res) => {
 });
 
 // Optional Demo Scenario, Reset & Sanitized Backup/Restore
-app.post('/api/v1/workspace/load-demo', (_req, res) => {
+app.post('/api/v1/workspace/load-demo', async (_req, res) => {
   try {
-    const state = store.loadDemoScenario();
+    const state = await store.loadDemoScenario();
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao carregar cenário demo.' });
+    sendError(res, err, 400, 'Falha ao carregar cenário demo.');
   }
 });
 
-app.post('/api/v1/workspace/reset', (_req, res) => {
+app.post('/api/v1/workspace/reset', async (_req, res) => {
   try {
-    const state = store.resetWorkspace();
+    const state = await store.resetWorkspace();
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao limpar inventário.' });
+    sendError(res, err, 400, 'Falha ao limpar inventário.');
   }
 });
 
@@ -647,12 +647,12 @@ app.get('/api/v1/workspace/backup', (_req, res) => {
   res.json(store.exportSanitizedBackup());
 });
 
-app.post('/api/v1/workspace/restore', (req, res) => {
+app.post('/api/v1/workspace/restore', async (req, res) => {
   try {
-    const state = store.restoreSanitizedBackup(req.body);
+    const state = await store.restoreSanitizedBackup(req.body);
     res.json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao restaurar backup.' });
+    sendError(res, err, 400, 'Falha ao restaurar backup.');
   }
 });
 
@@ -689,7 +689,7 @@ app.post('/api/v1/dns', async (req, res) => {
     const state = await store.addDnsInsight(body);
     res.status(201).json(state);
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Falha ao adicionar domínio DNS.' });
+    sendError(res, err, 400, 'Falha ao adicionar domínio DNS.');
   }
 });
 
@@ -699,7 +699,7 @@ app.post('/api/v1/dns/:id/list-status', async (req, res) => {
     const state = await store.updateDnsListStatus(req.params.id, listStatus);
     res.json(state);
   } catch (err) {
-    res.status(403).json({ error: err instanceof Error ? err.message : 'Falha ao atualizar lista DNS.' });
+    sendError(res, err, 403, 'Falha ao atualizar lista DNS.');
   }
 });
 
