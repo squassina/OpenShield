@@ -27,6 +27,7 @@ The owner turns on login and expects nobody else to become an administrator, rea
 3. **Given** login is required and no ingest token is configured, **When** an anonymous sender submits events, **Then** the request is refused.
 4. **Given** a sender with a valid ingest token, **When** it submits events, **Then** it receives only the processing result, never workspace data.
 5. **Given** any login configuration, **When** a page from another website sends a state-changing request, **Then** it is refused and nothing changes.
+6. **Given** login is required, **When** an anonymous visitor writes a protected path with different letter case, **Then** the request is refused.
 
 ---
 
@@ -143,6 +144,7 @@ The owner can trust that saved passwords reach only the service they were saved 
 - **FR-022**: System MUST show a live block as verified, and its incident as contained, only when at least one live gateway or DNS server confirms it. A block with no live target MUST be shown as simulated, not verified, in every view. Partial failures MUST be named.
 - **FR-023**: Ending a temporary DNS block MUST remove only a rule that OpenShield created for it. Existing allow and block rules, and rules whose creator is unknown, MUST be kept.
 - **FR-024**: System MUST refuse manual list changes for a domain with an outstanding block, and new manual DNS blocks while the kill switch is active.
+- **FR-025**: Login and ingestion checks MUST apply to every spelling of a path that reaches the same function, including different letter case.
 
 ### Key Entities
 

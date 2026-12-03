@@ -13,6 +13,7 @@ Existing fields remain. Changes:
 | `removalAttempts` | optional integer, 0 or more | Increases when an attempt starts |
 | `nextRemovalAt` | optional ISO date | Due immediately on entry, then 30 seconds after each failed attempt |
 | `manuallyClosedBy` | optional text | Set only by administrator confirmation |
+| `rollbackAvailable` | existing boolean | For live blocks: in `applying`, `active` and `verified`, `true` if the policy supports rollback. Always `true` in `removal_pending`, so a retry can be requested. `false` at the final status |
 
 An **outstanding block** is a live firewall or DNS block in `applying`, `active`, `verified` or `removal_pending`. Simulated blocks never enter `removal_pending`.
 
