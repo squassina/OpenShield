@@ -228,4 +228,28 @@ describe('geoThreatAnalytics', () => {
     expect(blockedBiz.countries.map((c) => c.isoAlpha2)).toEqual(['RU', 'BR', 'FR']);
     expect(blockedBiz.totalBlockedAttempts).toBe(48);
   });
+
+  it.each([
+    ['verified', 'live', 1],
+    ['expired', 'live', 1],
+    ['verified', 'simulated', 0],
+    ['awaiting_approval', 'simulated', 0],
+    ['applying', 'live', 0],
+    ['active', 'live', 0],
+    ['removal_pending', 'live', 0],
+  ] as const)('counts a block that is %s (%s) as %i blocked attempt(s)', (status, enforcementMode, count) => {
+    const state = createBaseState();
+    state.context.profile = 'business';
+    state.executions = [
+      {
+        id: 'x',
+        status,
+        enforcementMode,
+        actionType: 'nftables_temp_drop',
+        targetIp: '185.220.101.42',
+        createdAt: '2026-11-15T11:58:00.000Z',
+      },
+    ] as WorkspaceState['executions'];
+    expect(buildGeoThreatSummary(state, 'blocked').totalBlockedAttempts).toBe(count);
+  });
 });

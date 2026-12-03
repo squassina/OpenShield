@@ -435,4 +435,27 @@ describe('buildThreatLandscape', () => {
     expect(byId.unauthorizedAccess.mitigatedScore).toBeGreaterThan(25);
     expect(byId.unauthorizedAccess.score).toBe(0);
   });
+
+  it.each([
+    ['verified', 'live', 1],
+    ['active', 'live', 1],
+    ['applying', 'live', 1],
+    ['removal_pending', 'live', 1],
+    ['verified', 'simulated', 0],
+    ['expired', 'live', 0],
+  ] as const)('counts a block that is %s (%s) as %i active rule(s)', (status, enforcementMode, count) => {
+    const state = createBaseState();
+    const createdAt = '2026-11-15T11:58:00.000Z';
+    state.context.profile = 'business';
+    state.executions = [
+      { id: 'x', status, enforcementMode, actionType: 'nftables_temp_drop', createdAt },
+    ] as WorkspaceState['executions'];
+    const summary = buildTelemetrySummary(state, '1h', 'en-US', Date.parse('2026-11-15T12:00:00.000Z'));
+    expect(summary.activeFirewallRulesCount).toBe(count);
+    if (enforcementMode === 'simulated') {
+      state.executions = [];
+      const without = buildTelemetrySummary(state, '1h', 'en-US', Date.parse('2026-11-15T12:00:00.000Z'));
+      expect(summary.totalFirewallDrops).toBe(without.totalFirewallDrops);
+    }
+  });
 });

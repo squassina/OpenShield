@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { getIntlLocale } from '../i18n';
+import { isOutstandingBlock } from '../lib/executionStatus';
 import type { WorkspaceState } from '../types/openshield';
 import { NetworkHealthCard } from './NetworkHealthCard';
 import { OverviewAnomalyAlertsCard } from './OverviewAnomalyAlertsCard';
@@ -126,7 +127,7 @@ export function OverviewView({
   const activeIntegrations = scopedIntegrations.filter((i) => i.status === 'connected').length;
   const totalBlockedDns = scopedDnsInsights.reduce((acc, item) => acc + item.blockedCount, 0);
   const activeExecutions = scopedExecutions.filter(
-    (e) => e.status === 'verified' || e.status === 'awaiting_approval',
+    (e) => isOutstandingBlock(e) || e.status === 'awaiting_approval',
   );
   const incidentsPagination = usePagination(
     scopedIncidents,

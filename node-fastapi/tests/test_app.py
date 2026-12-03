@@ -5,11 +5,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 NODE_DIR = Path(__file__).resolve().parents[1]
 if str(NODE_DIR) not in sys.path:
     sys.path.insert(0, str(NODE_DIR))
 
+TOKEN = "test-token"
 _TEMP_DIR = tempfile.TemporaryDirectory()
 os.environ["OPENSHIELD_NODE_DB_PATH"] = str(Path(_TEMP_DIR.name) / "test-node.sqlite3")
 
@@ -47,14 +49,65 @@ class TestFastApiNode(unittest.TestCase):
         self.assertEqual(ssh["attemptsCount"], 2)
         self.assertEqual(ssh["srcIp"], "203.0.113.50")
 
-    def test_http_endpoints_if_httpx_available(self) -> None:
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {"OPENSHIELD_INGEST_TOKEN": TOKEN})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _client(self, **kwargs):
         if not HAS_TEST_CLIENT or TestClient is None:
             self.skipTest("fastapi TestClient (httpx) unavailable in environment")
-
         try:
-            client = TestClient(node_app.app)
+            return TestClient(node_app.app, **kwargs)
         except RuntimeError:
             self.skipTest("httpx not installed for FastAPI TestClient")
+
+    def _data_requests(self) -> list[tuple[str, str]]:
+        schema = node_app.app.openapi()["paths"]
+        found = [(m.upper(), p) for p, methods in schema.items() for m in methods if p.startswith("/api/v1")]
+        self.assertGreaterEqual(len(found), 7)
+        return found
+
+    def test_every_data_route_requires_the_token(self) -> None:
+        client = self._client()
+        refused = [
+            {},
+            {"X-OpenShield-Ingest-Token": "wrong"},
+            {"X-OpenShield-Ingest-Token": ""},
+            {"Authorization": "Bearer wrong"},
+            {"Authorization": TOKEN},
+            {"X-OpenShield-Ingest-Token": "t\u00e9st".encode("latin-1")},
+        ]
+        for method, path in self._data_requests():
+            for headers in refused:
+                with self.subTest(method=method, path=path, headers=headers):
+                    self.assertEqual(client.request(method, path, headers=headers).status_code, 401)
+            for headers in ({"X-OpenShield-Ingest-Token": TOKEN}, {"Authorization": f"Bearer {TOKEN}"}):
+                with self.subTest(method=method, path=path, headers=headers):
+                    self.assertNotIn(client.request(method, path, headers=headers).status_code, (401, 503))
+
+    def test_data_is_refused_when_no_token_is_configured(self) -> None:
+        client = self._client()
+        for configured in ("", "   "):
+            with mock.patch.dict(os.environ, {"OPENSHIELD_INGEST_TOKEN": configured}):
+                for method, path in self._data_requests():
+                    with self.subTest(method=method, path=path):
+                        res = client.request(method, path, headers={"X-OpenShield-Ingest-Token": configured})
+                        self.assertEqual(res.status_code, 503)
+                        self.assertIn("OPENSHIELD_INGEST_TOKEN", res.json()["detail"])
+
+    def test_open_routes_need_no_token_and_do_not_show_the_database_path(self) -> None:
+        client = self._client()
+        with mock.patch.dict(os.environ, {"OPENSHIELD_INGEST_TOKEN": ""}):
+            for path in ("/", "/health", "/api/health", "/favicon.ico"):
+                with self.subTest(path=path):
+                    res = client.get(path)
+                    self.assertLess(res.status_code, 300)
+                    self.assertNotIn(node_app.DB_PATH, res.text)
+                    self.assertNotIn("dbPath", res.text)
+
+    def test_http_endpoints_if_httpx_available(self) -> None:
+        client = self._client(headers={"X-OpenShield-Ingest-Token": TOKEN})
 
         health_res = client.get("/health")
         self.assertEqual(health_res.status_code, 200)

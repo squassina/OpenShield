@@ -11,7 +11,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "check:openwrt": "node scripts/check-openwrt.ts"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",

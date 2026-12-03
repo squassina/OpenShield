@@ -8,9 +8,10 @@ import type {
   RouterAccessAttempt,
   WorkspaceState,
 } from '../types/openshield';
+import { getExecutionStatusKey, isOutstandingBlock } from './executionStatus';
 import { normalizeIp } from './geoThreatAnalytics';
 
-export type TimelineStatus = 'blocked' | 'alert' | 'verified' | 'warning' | 'info';
+export type TimelineStatus = 'blocked' | 'alert' | 'verified' | 'simulated' | 'warning' | 'info';
 export type TimelineSortOrder = 'desc' | 'asc';
 
 export interface SecurityTimelineItem {
@@ -32,6 +33,8 @@ const AUDIT_HIGHLIGHT_TYPES = new Set<AuditEntry['eventType']>([
   'firewall.reconciled',
   'action.rolled_back',
   'action.expired',
+  'action.removal_pending',
+  'action.closed_manually',
 ]);
 
 function resolveDeviceName(
@@ -200,13 +203,16 @@ export function buildSecurityTimeline(
 
   // 3. Policy & firewall containment executions
   for (const exec of scopedExecutions) {
+    const statusKey = getExecutionStatusKey(exec);
     const status: TimelineStatus =
-      exec.status === 'verified' || exec.status === 'active'
+      statusKey === 'execVerified'
         ? 'verified'
-        : exec.status === 'awaiting_approval' || exec.status === 'aborted_kill_switch'
-          ? 'warning'
-          : exec.status === 'rolled_back' || exec.status === 'expired'
-            ? 'info'
+        : statusKey === 'execSimulated'
+          ? 'simulated'
+          : isOutstandingBlock(exec) ||
+              exec.status === 'awaiting_approval' ||
+              exec.status === 'aborted_kill_switch'
+            ? 'warning'
             : 'info';
 
     const severity: EventSeverity =
@@ -243,7 +249,9 @@ export function buildSecurityTimeline(
         ? 'alert'
         : entry.eventType === 'firewall.reconciled' || entry.eventType === 'kill_switch.reset'
           ? 'verified'
-          : 'info';
+          : entry.eventType === 'action.removal_pending'
+            ? 'warning'
+            : 'info';
 
     const severity: EventSeverity =
       entry.eventType === 'kill_switch.triggered'

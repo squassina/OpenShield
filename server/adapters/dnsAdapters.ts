@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import type { DnsInsight, OpenShieldEventV1 } from '../../src/types/openshield.ts';
+import type {
+  DnsInsight,
+  GatewayEnforcementDetail,
+  IntegrationAdapter,
+  OpenShieldEventV1,
+} from '../../src/types/openshield.ts';
 import { boundedFetchJson } from './httpClient.ts';
 
 export interface ClientQueryStats {
@@ -18,8 +23,7 @@ export interface DnsSyncResult {
 
 const IPV4_SIMPLE_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
-async function resolvePiholeHeaders(baseUrl: string, secret?: string): Promise<Record<string, string>> {
-  const password = secret || process.env.OPENSHIELD_PIHOLE_PASSWORD;
+async function resolvePiholeHeaders(baseUrl: string, password?: string): Promise<Record<string, string>> {
   if (!password) return {};
 
   // Attempt Pi-hole v6 session authentication (/api/auth), fallback to direct SID header
@@ -187,8 +191,8 @@ export async function syncAdguardLive(
   credentials?: { username?: string; secret?: string },
 ): Promise<DnsSyncResult> {
   const baseUrl = (endpointUrl || process.env.OPENSHIELD_ADGUARD_URL || '').replace(/\/control.*$/, '');
-  const user = credentials?.username || process.env.OPENSHIELD_ADGUARD_USERNAME;
-  const pass = credentials?.secret || process.env.OPENSHIELD_ADGUARD_PASSWORD;
+  const user = credentials?.username;
+  const pass = credentials?.secret;
 
   const headers: Record<string, string> = {};
   if (user && pass) {
@@ -497,16 +501,274 @@ export async function syncTechnitiumLive(
   };
 }
 
+type DnsCredentials = { username?: string; secret?: string };
+
+function dnsBaseUrl(kind: string, endpointUrl: string): string {
+  let url = endpointUrl;
+  if (kind === 'pihole-v6') url ||= process.env.OPENSHIELD_PIHOLE_URL || '';
+  if (kind === 'adguard-home') url ||= process.env.OPENSHIELD_ADGUARD_URL || '';
+  return url.replace(kind === 'adguard-home' ? /\/control.*$/ : /\/api.*$/, '').replace(/\/+$/, '');
+}
+
+const dnsQueues = new Map<string, Promise<unknown>>();
+
+/** Runs rule changes of one server one at a time. AdGuard replaces its whole list on each change. */
+function runOnDnsServer<T>(baseUrl: string, task: () => Promise<T>): Promise<T> {
+  const key = URL.canParse(baseUrl) ? new URL(baseUrl).origin : baseUrl;
+  const run = (dnsQueues.get(key) ?? Promise.resolve()).then(task);
+  dnsQueues.set(key, run.catch(() => undefined));
+  return run;
+}
+
+function adguardHeaders(credentials?: DnsCredentials): Record<string, string> {
+  const user = credentials?.username;
+  const pass = credentials?.secret;
+  if (!user || !pass) return {};
+  return { Authorization: `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}` };
+}
+
+async function readAdguardRules(
+  adapterName: string,
+  baseUrl: string,
+  headers: Record<string, string>,
+): Promise<string[]> {
+  const current = await boundedFetchJson<{ user_rules?: string[] | null } | null>(
+    `${baseUrl}/control/filtering/status`,
+    { headers, timeoutMs: 4000 },
+  );
+  // AdGuard Home is written in Go, which can send an empty list as null.
+  const rules = current.data?.user_rules === null ? [] : current.data?.user_rules;
+  if (!current.ok || !Array.isArray(rules)) {
+    throw new Error(
+      `${adapterName}: não foi possível ler as regras atuais (HTTP ${current.status}). Nenhuma regra foi alterada.`,
+    );
+  }
+  return rules;
+}
+
+async function writeAdguardRules(baseUrl: string, headers: Record<string, string>, rules: string[]): Promise<void> {
+  const res = await boundedFetchJson(`${baseUrl}/control/filtering/set_rules`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ rules }),
+    timeoutMs: 5000,
+  });
+  if (!res.ok) {
+    throw new Error(`AdGuard Home recusou atualização de regra (HTTP ${res.status}).`);
+  }
+}
+
+interface DnsDomainRules {
+  block: 'absent' | 'enabled' | 'disabled';
+  allowed: boolean;
+}
+
+interface DnsRuleClient {
+  read: () => Promise<DnsDomainRules>;
+  add: () => Promise<void>;
+  remove: () => Promise<void>;
+  close?: () => Promise<unknown>;
+}
+
+async function openPiholeRules(name: string, baseUrl: string, domain: string, credentials: DnsCredentials): Promise<DnsRuleClient> {
+  const headers = await resolvePiholeHeaders(baseUrl, credentials.secret);
+  const list = async (type: 'deny' | 'allow') => {
+    const res = await boundedFetchJson<{ domains?: Array<{ domain?: string; enabled?: boolean }> }>(
+      `${baseUrl}/api/domains/${type}/exact/${encodeURIComponent(domain)}`,
+      { headers, timeoutMs: 4000 },
+    );
+    if (!res.ok || !Array.isArray(res.data?.domains)) {
+      throw new Error(`${name}: não foi possível ler as regras atuais (HTTP ${res.status}).`);
+    }
+    return res.data.domains.find((rule) => rule.domain?.toLowerCase() === domain);
+  };
+  return {
+    read: async () => {
+      const deny = await list('deny');
+      const allow = await list('allow');
+      return {
+        block: !deny ? 'absent' : deny.enabled === false ? 'disabled' : 'enabled',
+        allowed: allow !== undefined && allow.enabled !== false,
+      };
+    },
+    add: async () => {
+      const res = await boundedFetchJson(`${baseUrl}/api/domains/deny/exact`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ domain, comment: 'Bloqueio temporário do OpenShield', enabled: true }),
+        timeoutMs: 5000,
+      });
+      if (!res.ok) throw new Error(`${name} recusou regra DNS (HTTP ${res.status}).`);
+    },
+    remove: async () => {
+      const res = await boundedFetchJson(
+        `${baseUrl}/api/domains/deny/exact/${encodeURIComponent(domain)}`,
+        { method: 'DELETE', headers, timeoutMs: 4000 },
+      );
+      if (!res.ok) throw new Error(`${name} recusou a remoção da regra DNS (HTTP ${res.status}).`);
+    },
+    // Pi-hole allows few open sessions, and a removal can be retried for hours.
+    close: () => boundedFetchJson(`${baseUrl}/api/auth`, { method: 'DELETE', headers, timeoutMs: 2000 }),
+  };
+}
+
+function openAdguardRules(name: string, baseUrl: string, domain: string, credentials: DnsCredentials): DnsRuleClient {
+  const headers = adguardHeaders(credentials);
+  const blockRule = `||${domain}^`;
+  const readRules = () => readAdguardRules(name, baseUrl, headers);
+  return {
+    read: async () => {
+      const rules = await readRules();
+      return {
+        block: rules.includes(blockRule) ? 'enabled' : 'absent',
+        allowed: rules.some((rule) => rule.startsWith(`@@||${domain}^`)),
+      };
+    },
+    add: async () => writeAdguardRules(baseUrl, headers, [...(await readRules()), blockRule]),
+    remove: async () =>
+      writeAdguardRules(baseUrl, headers, (await readRules()).filter((rule) => rule !== blockRule)),
+  };
+}
+
+function openTechnitiumRules(name: string, baseUrl: string, domain: string, credentials: DnsCredentials): DnsRuleClient {
+  const call = async (path: string, method: 'GET' | 'POST') => {
+    const url = new URL(`${baseUrl}/api/${path}`);
+    if (credentials.secret) url.searchParams.set('token', credentials.secret);
+    url.searchParams.set('domain', domain);
+    const res = await boundedFetchJson<{
+      status?: string;
+      response?: { domain?: string; records?: unknown[] };
+    }>(url.href, { method, timeoutMs: 5000 });
+    // Technitium reports errors, such as an invalid token, in a successful HTTP reply.
+    if (!res.ok || res.data?.status !== 'ok') {
+      throw new Error(`${name} recusou ${path} (HTTP ${res.status}, status ${res.data?.status ?? 'ausente'}).`);
+    }
+    return res.data.response;
+  };
+  const has = async (list: 'blocked' | 'allowed') => {
+    const reply = await call(`${list}/list`, 'GET');
+    if (typeof reply?.domain !== 'string' || !Array.isArray(reply.records)) {
+      throw new Error(`${name}: resposta inválida ao ler as regras atuais.`);
+    }
+    // Technitium may answer with a subdomain when the requested name has no rule.
+    return reply.domain.toLowerCase() === domain && reply.records.length > 0;
+  };
+  return {
+    read: async () => ({ block: (await has('blocked')) ? 'enabled' : 'absent', allowed: await has('allowed') }),
+    add: async () => void (await call('blocked/add', 'POST')),
+    remove: async () => void (await call('blocked/delete', 'POST')),
+  };
+}
+
+const DNS_RULE_CLIENTS: Record<
+  string,
+  (name: string, baseUrl: string, domain: string, credentials: DnsCredentials) => DnsRuleClient | Promise<DnsRuleClient>
+> = {
+  'pihole-v6': openPiholeRules,
+  'adguard-home': openAdguardRules,
+  'technitium-dns': openTechnitiumRules,
+};
+
+/** Live DNS services where OpenShield can add and remove rules. */
+export function selectLiveDnsServers(integrations: IntegrationAdapter[]): IntegrationAdapter[] {
+  return integrations.filter((i) => i.domain === 'dns' && i.mode === 'live' && i.kind in DNS_RULE_CLIENTS);
+}
+
+function withDnsRules<T>(
+  server: IntegrationAdapter,
+  domain: string,
+  credentials: DnsCredentials,
+  task: (rules: DnsRuleClient) => Promise<T>,
+): Promise<T> {
+  const baseUrl = dnsBaseUrl(server.kind, server.liveEndpointUrl);
+  return runOnDnsServer(baseUrl, async () => {
+    const rules = await DNS_RULE_CLIENTS[server.kind](server.name, baseUrl, domain.trim().toLowerCase(), credentials);
+    try {
+      return await task(rules);
+    } finally {
+      await rules.close?.().catch(() => undefined);
+    }
+  });
+}
+
+/**
+ * Blocks a domain without replacing any rule of the owner.
+ * `beforeWrite` runs just before a rule is created, so the caller can save that OpenShield owns it.
+ */
+export async function addTemporaryDnsBlock(
+  server: IntegrationAdapter,
+  domain: string,
+  credentials: DnsCredentials,
+  beforeWrite: () => void,
+): Promise<GatewayEnforcementDetail> {
+  let ruleCreated = false;
+  const result = (status: GatewayEnforcementDetail['status'], detail: string): GatewayEnforcementDetail => ({
+    gatewayId: server.id,
+    gatewayName: server.name,
+    enforcementMode: 'live',
+    status,
+    ruleCreated,
+    detail,
+  });
+  try {
+    return await withDnsRules(server, domain, credentials, async (rules) => {
+      const current = await rules.read();
+      if (current.allowed) return result('failed', 'O domínio está liberado por uma regra existente, que foi mantida.');
+      if (current.block === 'disabled') return result('failed', 'Já existe uma regra desativada para o domínio, que foi mantida.');
+      if (current.block === 'enabled') return result('applied', 'O domínio já estava bloqueado por uma regra existente.');
+
+      beforeWrite();
+      ruleCreated = true;
+      await rules.add();
+      if ((await rules.read()).block !== 'enabled') throw new Error('A regra não apareceu após a gravação.');
+      return result('applied', 'Regra temporária criada e confirmada.');
+    });
+  } catch (err) {
+    return result('failed', err instanceof Error ? err.message : 'Falha ao aplicar regra DNS.');
+  }
+}
+
+/** Removes a rule only if OpenShield created it. If the creator is unknown, it only reads the server. */
+export async function removeTemporaryDnsBlock(
+  server: IntegrationAdapter,
+  domain: string,
+  previous: GatewayEnforcementDetail,
+  credentials: DnsCredentials,
+): Promise<GatewayEnforcementDetail> {
+  if (previous.status === 'rolled_back' || previous.ruleCreated === false) return previous;
+  try {
+    return await withDnsRules(server, domain, credentials, async (rules) => {
+      if ((await rules.read()).block !== 'absent') {
+        if (!previous.ruleCreated) {
+          throw new Error('A regra ainda existe, e não se sabe quem a criou. Remova-a no servidor DNS, se for o caso.');
+        }
+        await rules.remove();
+        if ((await rules.read()).block !== 'absent') throw new Error('A regra ainda existe após a remoção.');
+      }
+      return { ...previous, status: 'rolled_back', detail: 'Remoção confirmada.' };
+    });
+  } catch (err) {
+    return { ...previous, status: 'failed', detail: err instanceof Error ? err.message : 'Falha ao remover regra DNS.' };
+  }
+}
+
 export async function pushDnsRuleLive(
+  ...args: Parameters<typeof writeManualDnsRule>
+): Promise<string> {
+  const [kind, , endpointUrl] = args;
+  return runOnDnsServer(dnsBaseUrl(kind, endpointUrl), () => writeManualDnsRule(...args));
+}
+
+async function writeManualDnsRule(
   kind: string,
   adapterName: string,
   endpointUrl: string,
   domain: string,
   listStatus: DnsInsight['listStatus'],
-  credentials?: { username?: string; secret?: string },
+  credentials?: DnsCredentials,
 ): Promise<string> {
   if (kind === 'pihole-v6') {
-    const baseUrl = (endpointUrl || process.env.OPENSHIELD_PIHOLE_URL || '').replace(/\/api.*$/, '');
+    const baseUrl = dnsBaseUrl(kind, endpointUrl);
     const headers = await resolvePiholeHeaders(baseUrl, credentials?.secret);
 
     if (listStatus === 'blocked' || listStatus === 'allowed') {
@@ -542,26 +804,10 @@ export async function pushDnsRuleLive(
   }
 
   if (kind === 'adguard-home') {
-    const baseUrl = (endpointUrl || process.env.OPENSHIELD_ADGUARD_URL || '').replace(/\/control.*$/, '');
-    const user = credentials?.username || process.env.OPENSHIELD_ADGUARD_USERNAME;
-    const pass = credentials?.secret || process.env.OPENSHIELD_ADGUARD_PASSWORD;
-    const headers: Record<string, string> = {};
-    if (user && pass) {
-      headers.Authorization = `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
-    }
-
-    let currentRules: string[] = [];
-    try {
-      const fRes = await boundedFetchJson<{ user_rules?: string[] }>(
-        `${baseUrl}/control/filtering/status`,
-        { headers, timeoutMs: 4000 },
-      );
-      if (fRes.ok && Array.isArray(fRes.data.user_rules)) {
-        currentRules = fRes.data.user_rules;
-      }
-    } catch {
-      // Fallback to empty base rules if status check fails
-    }
+    const baseUrl = dnsBaseUrl(kind, endpointUrl);
+    const headers = adguardHeaders(credentials);
+    // set_rules replaces the whole list, so nothing is written unless the current list was read.
+    const currentRules = await readAdguardRules(adapterName, baseUrl, headers);
 
     const blockRule = `||${domain}^`;
     const allowRule = `@@||${domain}^`;
@@ -570,22 +816,14 @@ export async function pushDnsRuleLive(
     if (listStatus === 'blocked') cleanedRules.push(blockRule);
     else if (listStatus === 'allowed') cleanedRules.push(allowRule);
 
-    const res = await boundedFetchJson(`${baseUrl}/control/filtering/set_rules`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ rules: cleanedRules }),
-      timeoutMs: 5000,
-    });
-    if (!res.ok) {
-      throw new Error(`AdGuard Home recusou atualização de regra (HTTP ${res.status}).`);
-    }
+    await writeAdguardRules(baseUrl, headers, cleanedRules);
     return listStatus === 'monitored'
       ? `${adapterName}: regra removida (monitorado)`
       : `${adapterName}: regra aplicada`;
   }
 
   if (kind === 'technitium-dns') {
-    const baseUrl = endpointUrl.replace(/\/api.*$/, '');
+    const baseUrl = dnsBaseUrl(kind, endpointUrl);
     const tokenParam = credentials?.secret ? `token=${encodeURIComponent(credentials.secret)}&` : '';
     if (listStatus === 'blocked') {
       const res = await boundedFetchJson(

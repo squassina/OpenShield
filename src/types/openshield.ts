@@ -164,7 +164,10 @@ export interface GatewayEnforcementDetail {
   gatewayName: string;
   enforcementMode: 'live' | 'simulated';
   ruleRef?: string;
-  status: 'applied' | 'reconciled' | 'rolled_back' | 'failed';
+  /** Only `rolled_back` confirms removal. */
+  status: 'pending' | 'applied' | 'reconciled' | 'rolled_back' | 'failed';
+  /** DNS only. Missing on older blocks, where the creator of the rule is unknown. */
+  ruleCreated?: boolean;
   detail: string;
 }
 
@@ -186,11 +189,17 @@ export interface ActionExecution {
   status:
     | 'dry_run'
     | 'awaiting_approval'
+    | 'applying'
     | 'active'
     | 'verified'
+    | 'removal_pending'
     | 'expired'
     | 'rolled_back'
     | 'aborted_kill_switch';
+  removalReason?: 'expired' | 'rolled_back' | 'aborted_kill_switch' | 'apply_failed';
+  removalAttempts?: number;
+  nextRemovalAt?: string;
+  manuallyClosedBy?: string;
   ttlSeconds: number;
   expiresAt: string | null;
   executedBy: string;
@@ -227,6 +236,8 @@ export interface AuditEntry {
     | 'action.verified'
     | 'action.expired'
     | 'action.rolled_back'
+    | 'action.removal_pending'
+    | 'action.closed_manually'
     | 'kill_switch.triggered'
     | 'kill_switch.reset'
     | 'notification.added'

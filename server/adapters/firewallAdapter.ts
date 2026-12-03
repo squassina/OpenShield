@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type {
   ActionExecution,
   GatewayEnforcementDetail,
@@ -10,7 +11,6 @@ export interface FirewallEnforcementResult {
   enforcementMode: 'live' | 'simulated';
   ruleRef?: string;
   gatewayId?: string;
-  gatewayResults?: GatewayEnforcementDetail[];
   detail: string;
 }
 
@@ -19,7 +19,6 @@ export interface FirewallRuleTarget {
   targetIp?: string;
   actionType: 'nftables_temp_drop' | 'isolate_iot_segment';
   persistentUci?: boolean;
-  targetGatewayIds?: string[];
 }
 
 export interface FirewallReconciliationSummary {
@@ -29,22 +28,32 @@ export interface FirewallReconciliationSummary {
   errors: string[];
 }
 
-const IPV4_EXACT = /^(?:\d{1,3}\.){3}\d{1,3}$/;
-const IPV6_EXACT = /^[0-9a-fA-F:]{3,45}$/;
 const OPNSENSE_ALIAS_NAME = 'openshield_blocked';
 
 export function assertValidIp(rawIp: string): { ip: string; family: 'ip' | 'ip6' } {
-  const clean = normalizeIpAddress(rawIp);
-  if (IPV4_EXACT.test(clean)) {
-    const octets = clean.split('.').map(Number);
-    if (octets.every((o) => Number.isInteger(o) && o >= 0 && o <= 255)) {
-      return { ip: clean, family: 'ip' };
-    }
+  const ip = canonicalIp(rawIp);
+  const version = isIP(ip);
+  if (version === 0 || ip.includes('%')) {
+    throw new Error(`Endereço IP inválido para regra de firewall: "${rawIp}".`);
   }
-  if (IPV6_EXACT.test(clean) && clean.includes(':')) {
-    return { ip: clean, family: 'ip6' };
+  return { ip, family: version === 6 ? 'ip6' : 'ip' };
+}
+
+/** One spelling per address, so that equal addresses compare as equal. */
+export function canonicalIp(raw: string): string {
+  const ip = normalizeIpAddress(raw).toLowerCase();
+  if (!ip.includes(':')) return ip;
+  let canonical: string;
+  try {
+    canonical = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+  } catch {
+    return ip;
   }
-  throw new Error(`Endereço IP inválido para regra de firewall: "${rawIp}".`);
+  // The URL parser writes an IPv4-mapped address as two hexadecimal groups.
+  const mapped = canonical.match(/^::ffff:([0-9a-f]+):([0-9a-f]+)$/);
+  if (!mapped) return canonical;
+  const [high, low] = [parseInt(mapped[1], 16), parseInt(mapped[2], 16)];
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
 }
 
 function isOpenWrtUbusAdapter(adapter: IntegrationAdapter): boolean {
@@ -66,7 +75,6 @@ function resolveOpenWrtUbusUrl(endpointUrl: string): string {
 export function selectLiveGatewayAdapters(
   integrations: IntegrationAdapter[],
   preferredSiteId?: string,
-  targetGatewayIds?: string[],
 ): IntegrationAdapter[] {
   const candidates = integrations.filter(
     (i) =>
@@ -74,12 +82,6 @@ export function selectLiveGatewayAdapters(
       Boolean(i.liveEndpointUrl?.trim()) &&
       (isOpenWrtUbusAdapter(i) || i.kind === 'opnsense-api'),
   );
-
-  if (targetGatewayIds && targetGatewayIds.length > 0) {
-    const wanted = new Set(targetGatewayIds);
-    const targeted = candidates.filter((c) => wanted.has(c.id));
-    if (targeted.length > 0) return targeted;
-  }
 
   if (preferredSiteId) {
     const siteMatched = candidates.filter((c) => c.siteId === preferredSiteId);
@@ -164,25 +166,65 @@ async function applyOpenWrtUciPersistence(
   return section;
 }
 
+type ShellResult = { code: unknown; stdout: string; stderr: string };
+
+async function runOpenWrtCommand(
+  ubusUrl: string,
+  token: string,
+  command: string,
+  params: string[],
+): Promise<ShellResult> {
+  const res = await callUbus(ubusUrl, token, 'file', 'exec', { command, params });
+  return {
+    code: res.code,
+    stdout: typeof res.stdout === 'string' ? res.stdout : '',
+    stderr: typeof res.stderr === 'string' ? res.stderr.trim() : '',
+  };
+}
+
+function commandError(label: string, res: ShellResult): Error {
+  return new Error(`${label} falhou (código ${res.code ?? 'ausente'})${res.stderr ? `: ${res.stderr}` : ''}`);
+}
+
+/** Lists one nftables table. A missing table is empty, and any other error throws. */
+async function listNftTable(ubusUrl: string, token: string, table: string, flags: string[] = []): Promise<string> {
+  const res = await runOpenWrtCommand(ubusUrl, token, 'nft', [...flags, 'list', 'table', 'inet', table]);
+  if (res.code === 0) return res.stdout;
+  if (/No such file or directory/i.test(res.stderr)) return '';
+  throw commandError(`Leitura da tabela nftables inet ${table}`, res);
+}
+
+async function hasUciSection(ubusUrl: string, token: string, section: string): Promise<boolean> {
+  const res = await runOpenWrtCommand(ubusUrl, token, 'uci', ['get', `firewall.${section}`]);
+  if (res.code === 0) return true;
+  if (/Entry not found/i.test(res.stderr)) return false;
+  throw commandError('Leitura da regra UCI', res);
+}
+
 async function removeOpenWrtUciPersistence(
   ubusUrl: string,
   token: string,
   executionId: string,
 ): Promise<void> {
   const section = `openshield_${executionId.replace(/[^a-zA-Z0-9_]/g, '_')}`;
-  const del = await callUbus(ubusUrl, token, 'file', 'exec', {
-    command: 'uci',
-    params: ['-q', 'delete', `firewall.${section}`],
-  });
-  if (typeof del.code === 'number' && del.code === 0) {
-    await callUbus(ubusUrl, token, 'file', 'exec', {
-      command: 'uci',
-      params: ['commit', 'firewall'],
-    });
-    await callUbus(ubusUrl, token, 'file', 'exec', {
-      command: '/etc/init.d/firewall',
-      params: ['reload'],
-    }).catch(() => undefined);
+  if (await hasUciSection(ubusUrl, token, section)) {
+    const del = await runOpenWrtCommand(ubusUrl, token, 'uci', ['delete', `firewall.${section}`]);
+    if (del.code !== 0) throw commandError('Remoção da regra UCI', del);
+  }
+  // Always commit: an earlier attempt may have deleted the rule and then failed here.
+  const commit = await runOpenWrtCommand(ubusUrl, token, 'uci', ['commit', 'firewall']);
+  if (commit.code !== 0) throw commandError('uci commit firewall', commit);
+  if (await hasUciSection(ubusUrl, token, section)) {
+    throw new Error(`A regra UCI firewall.${section} ainda existe.`);
+  }
+
+  // The running firewall keeps a deleted UCI rule until it reloads.
+  if ((await listNftTable(ubusUrl, token, 'fw4')).includes(section)) {
+    // A slow reload can exceed the time limit and still work, so only the listing decides.
+    await runOpenWrtCommand(ubusUrl, token, '/etc/init.d/firewall', ['reload']).catch(() => undefined);
+    if ((await listNftTable(ubusUrl, token, 'fw4')).includes(section)) {
+      throw new Error(`A regra ${section} continua ativa no firewall; o reload não foi concluído.`);
+    }
   }
 }
 
@@ -191,17 +233,13 @@ async function listOpenWrtRulesetStdout(
   credentials: { username?: string; secret?: string },
 ): Promise<string> {
   const ubusUrl = resolveOpenWrtUbusUrl(adapter.liveEndpointUrl);
-  const username = credentials.username || process.env.OPENSHIELD_OPENWRT_USERNAME || '';
-  const password = credentials.secret || process.env.OPENSHIELD_OPENWRT_PASSWORD || '';
+  const username = credentials.username || '';
+  const password = credentials.secret || '';
   if (!username || !password) {
-    return '';
+    throw new Error(`Credenciais ubus ausentes para ${adapter.name}.`);
   }
   const token = await openwrtLogin(ubusUrl, username, password);
-  const res = await callUbus(ubusUrl, token, 'file', 'exec', {
-    command: 'nft',
-    params: ['-a', 'list', 'table', 'inet', 'openshield'],
-  });
-  return typeof res.stdout === 'string' ? res.stdout : '';
+  return listNftTable(ubusUrl, token, 'openshield', ['-a']);
 }
 
 function parseOpenWrtHandlesFromStdout(
@@ -252,16 +290,11 @@ async function applyOpenWrtRule(
   target: FirewallRuleTarget,
   credentials: { username?: string; secret?: string },
 ): Promise<FirewallEnforcementResult> {
-  if (!target.targetIp) {
-    return {
-      enforcementMode: 'simulated',
-      detail: 'Simulado (regra sem IP alvo específico para nftables).',
-    };
-  }
+  if (!target.targetIp) throw new Error('Bloqueio sem IP alvo.');
 
   const ubusUrl = resolveOpenWrtUbusUrl(adapter.liveEndpointUrl);
-  const username = credentials.username || process.env.OPENSHIELD_OPENWRT_USERNAME || '';
-  const password = credentials.secret || process.env.OPENSHIELD_OPENWRT_PASSWORD || '';
+  const username = credentials.username || '';
+  const password = credentials.secret || '';
   if (!username || !password) {
     throw new Error(
       `Credenciais ubus ausentes para ${adapter.name}. Configure usuário e senha em Configurações.`,
@@ -334,44 +367,43 @@ async function rollbackOpenWrtRule(
   persistentUci?: boolean,
 ): Promise<FirewallEnforcementResult> {
   const ubusUrl = resolveOpenWrtUbusUrl(adapter.liveEndpointUrl);
-  const username = credentials.username || process.env.OPENSHIELD_OPENWRT_USERNAME || '';
-  const password = credentials.secret || process.env.OPENSHIELD_OPENWRT_PASSWORD || '';
+  const username = credentials.username || '';
+  const password = credentials.secret || '';
   if (!username || !password) {
     throw new Error(`Credenciais ubus ausentes para rollback em ${adapter.name}.`);
   }
 
   try {
     const token = await openwrtLogin(ubusUrl, username, password);
-    const verify = await verifyOpenWrtRule(adapter, executionId, credentials);
-
-    if (persistentUci) {
+    // Older blocks may not say whether a saved rule was written, so only an explicit `false` skips it.
+    if (persistentUci !== false) {
       await removeOpenWrtUciPersistence(ubusUrl, token, executionId);
     }
 
-    if (!verify.found || verify.handles.length === 0) {
+    const verify = await verifyOpenWrtRule(adapter, executionId, credentials);
+    if (!verify.found) {
       return {
         enforcementMode: 'live',
         gatewayId: adapter.id,
         ruleRef: `nft:inet/openshield:openshield_${executionId}`,
-        detail: `Rollback concluído em ${adapter.name}: regra já não estava presente em inet openshield.`,
+        detail: `Remoção confirmada em ${adapter.name}: regra já não estava presente em inet openshield.`,
       };
     }
 
     for (const h of verify.handles) {
-      const delRes = await callUbus(ubusUrl, token, 'file', 'exec', {
-        command: 'nft',
-        params: ['delete', 'rule', 'inet', 'openshield', h.chain, 'handle', h.handle],
-      });
-      if (typeof delRes.code === 'number' && delRes.code !== 0) {
-        throw new Error(`Falha ao remover handle ${h.chain}#${h.handle} (código ${delRes.code}).`);
-      }
+      const params = ['delete', 'rule', 'inet', 'openshield', h.chain, 'handle', h.handle];
+      const del = await runOpenWrtCommand(ubusUrl, token, 'nft', params);
+      if (del.code !== 0) throw commandError(`Remoção do handle ${h.chain}#${h.handle}`, del);
+    }
+    if ((await verifyOpenWrtRule(adapter, executionId, credentials)).found) {
+      throw new Error(`A regra openshield_${executionId} ainda aparece em ${adapter.name}.`);
     }
 
     return {
       enforcementMode: 'live',
       gatewayId: adapter.id,
       ruleRef: verify.ruleRef,
-      detail: `Rollback real executado em ${adapter.name}: ${verify.handles.length} regra(s) nftables removida(s).`,
+      detail: `Remoção confirmada em ${adapter.name}: ${verify.handles.length} regra(s) nftables removida(s).`,
     };
   } catch (err) {
     throw new Error(formatOpenWrtFirewallDiagnostic(err));
@@ -379,8 +411,8 @@ async function rollbackOpenWrtRule(
 }
 
 function buildOpnsenseAuthHeader(credentials: { username?: string; secret?: string }): Record<string, string> {
-  const key = credentials.username || process.env.OPENSHIELD_OPNSENSE_KEY || '';
-  const secret = credentials.secret || process.env.OPENSHIELD_OPNSENSE_SECRET || '';
+  const key = credentials.username || '';
+  const secret = credentials.secret || '';
   if (!key || !secret) {
     throw new Error('API Key/Secret do OPNsense não configurados para aplicação de firewall.');
   }
@@ -394,12 +426,7 @@ async function applyOpnsenseRule(
   target: FirewallRuleTarget,
   credentials: { username?: string; secret?: string },
 ): Promise<FirewallEnforcementResult> {
-  if (!target.targetIp) {
-    return {
-      enforcementMode: 'simulated',
-      detail: 'Simulado (regra sem IP alvo específico para alias OPNsense).',
-    };
-  }
+  if (!target.targetIp) throw new Error('Bloqueio sem IP alvo.');
   const { ip } = assertValidIp(target.targetIp);
   const baseUrl = adapter.liveEndpointUrl.replace(/\/api.*$/, '').replace(/\/+$/, '');
   const headers = buildOpnsenseAuthHeader(credentials);
@@ -440,7 +467,7 @@ async function listOpnsenseAliasIps(
 ): Promise<Set<string>> {
   const baseUrl = adapter.liveEndpointUrl.replace(/\/api.*$/, '').replace(/\/+$/, '');
   const headers = buildOpnsenseAuthHeader(credentials);
-  const listRes = await boundedFetchJson<{ rows?: Array<{ ip?: string; address?: string }> }>(
+  const listRes = await boundedFetchJson<{ total?: number; rows?: Array<{ ip?: string; address?: string }> }>(
     `${baseUrl}/api/firewall/alias_util/list/${OPNSENSE_ALIAS_NAME}`,
     {
       method: 'GET',
@@ -448,14 +475,11 @@ async function listOpnsenseAliasIps(
       timeoutMs: 5000,
     },
   );
-  const ips = new Set<string>();
-  if (listRes.ok && Array.isArray(listRes.data.rows)) {
-    for (const row of listRes.data.rows) {
-      const candidate = normalizeIpAddress(String(row.ip ?? row.address ?? ''));
-      if (candidate) ips.add(candidate);
-    }
+  const rows = listRes.data?.rows;
+  if (!listRes.ok || !Array.isArray(rows) || Number(listRes.data.total ?? 0) > rows.length) {
+    throw new Error(`OPNsense (${adapter.name}): não foi possível ler o alias ${OPNSENSE_ALIAS_NAME} (HTTP ${listRes.status}).`);
   }
-  return ips;
+  return new Set(rows.map((row) => canonicalIp(String(row.ip ?? row.address ?? ''))));
 }
 
 async function rollbackOpnsenseRule(
@@ -464,10 +488,7 @@ async function rollbackOpnsenseRule(
   credentials: { username?: string; secret?: string },
 ): Promise<FirewallEnforcementResult> {
   if (!targetIp) {
-    return {
-      enforcementMode: 'simulated',
-      detail: 'Rollback simulado (sem IP alvo registrado).',
-    };
+    throw new Error('Bloqueio sem IP alvo registrado; a remoção não pode ser confirmada.');
   }
   const { ip } = assertValidIp(targetIp);
   const baseUrl = adapter.liveEndpointUrl.replace(/\/api.*$/, '').replace(/\/+$/, '');
@@ -482,7 +503,7 @@ async function rollbackOpnsenseRule(
       timeoutMs: 5000,
     },
   );
-  if (!delRes.ok) {
+  if (!delRes.ok || delRes.data?.status !== 'done') {
     throw new Error(
       `OPNsense (${adapter.name}) falhou ao remover ${ip} do alias ${OPNSENSE_ALIAS_NAME} (HTTP ${delRes.status}).`,
     );
@@ -495,171 +516,77 @@ async function rollbackOpnsenseRule(
     timeoutMs: 5000,
   });
 
+  if ((await listOpnsenseAliasIps(adapter, credentials)).has(canonicalIp(ip))) {
+    throw new Error(`${ip} ainda aparece no alias ${OPNSENSE_ALIAS_NAME} de ${adapter.name}.`);
+  }
+
   return {
     enforcementMode: 'live',
     gatewayId: adapter.id,
     ruleRef: `opnsense:alias/${OPNSENSE_ALIAS_NAME}:${ip}`,
-    detail: `Rollback real executado em ${adapter.name}: ${ip} removido de ${OPNSENSE_ALIAS_NAME}.`,
+    detail: `Remoção confirmada em ${adapter.name}: ${ip} não está mais em ${OPNSENSE_ALIAS_NAME}.`,
   };
 }
 
+/**
+ * Applies a rule on every given gateway, and returns one result per gateway.
+ * `failed` does not prove that no rule exists, because a reply can be lost.
+ */
 export async function applyFirewallRuleLive(
-  integrations: IntegrationAdapter[],
+  gateways: IntegrationAdapter[],
   target: FirewallRuleTarget,
   getCredential: (integrationId: string) => { username?: string; secret?: string } | null,
-  preferredSiteId?: string,
-): Promise<FirewallEnforcementResult> {
-  const gateways = selectLiveGatewayAdapters(
-    integrations,
-    preferredSiteId,
-    target.targetGatewayIds,
+): Promise<GatewayEnforcementDetail[]> {
+  return Promise.all(
+    gateways.map(async (gw): Promise<GatewayEnforcementDetail> => {
+      const base = { gatewayId: gw.id, gatewayName: gw.name, enforcementMode: 'live' } as const;
+      const creds = getCredential(gw.id) ?? {};
+      try {
+        const res =
+          gw.kind === 'openwrt-rpcd'
+            ? await applyOpenWrtRule(gw, target, creds)
+            : await applyOpnsenseRule(gw, target, creds);
+        return { ...base, status: 'applied', ruleRef: res.ruleRef, detail: res.detail };
+      } catch (err) {
+        return { ...base, status: 'failed', detail: err instanceof Error ? err.message : 'Falha desconhecida no gateway.' };
+      }
+    }),
   );
-  if (gateways.length === 0) {
-    return {
-      enforcementMode: 'simulated',
-      detail:
-        'Contenção registrada em modo simulado (nenhum gateway OpenWrt ubus ou OPNsense configurado em API Real).',
-    };
-  }
-
-  if (!target.targetIp) {
-    return {
-      enforcementMode: 'simulated',
-      detail: 'Simulado (regra sem IP alvo específico para firewall).',
-    };
-  }
-
-  const gatewayResults: GatewayEnforcementDetail[] = [];
-  const errors: string[] = [];
-
-  for (const gw of gateways) {
-    const creds = getCredential(gw.id) ?? {};
-    try {
-      const res =
-        gw.kind === 'openwrt-rpcd'
-          ? await applyOpenWrtRule(gw, target, creds)
-          : await applyOpnsenseRule(gw, target, creds);
-      gatewayResults.push({
-        gatewayId: gw.id,
-        gatewayName: gw.name,
-        enforcementMode: res.enforcementMode,
-        ruleRef: res.ruleRef,
-        status: 'applied',
-        detail: res.detail,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Falha desconhecida no gateway.';
-      errors.push(`${gw.name}: ${msg}`);
-      gatewayResults.push({
-        gatewayId: gw.id,
-        gatewayName: gw.name,
-        enforcementMode: 'simulated',
-        status: 'failed',
-        detail: msg,
-      });
-    }
-  }
-
-  const applied = gatewayResults.filter((r) => r.status === 'applied' && r.enforcementMode === 'live');
-  if (applied.length === 0) {
-    throw new Error(errors.join(' | ') || 'Falha ao aplicar regra em todos os gateways do site.');
-  }
-
-  const ruleRefs = applied.map((r) => r.ruleRef).filter(Boolean).join(' + ');
-  const summaryDetail =
-    applied.length === gateways.length
-      ? applied.map((r) => r.detail).join(' | ')
-      : `Aplicado em ${applied.length}/${gateways.length} gateway(s): ${applied.map((r) => r.gatewayName).join(', ')}. Falhas: ${errors.join(' | ')}`;
-
-  return {
-    enforcementMode: 'live',
-    gatewayId: applied[0].gatewayId,
-    ruleRef: ruleRefs || undefined,
-    gatewayResults,
-    detail: summaryDetail,
-  };
 }
 
+/**
+ * Removes a block from every recorded gateway that has not confirmed its removal yet.
+ * Returns one result per recorded gateway. Only `rolled_back` means that the rule is gone.
+ */
 export async function rollbackFirewallRuleLive(
   integrations: IntegrationAdapter[],
   params: {
     executionId: string;
     targetIp?: string;
-    ruleRef?: string;
-    enforcementMode?: 'live' | 'simulated';
     persistentUci?: boolean;
-    gatewayResults?: GatewayEnforcementDetail[];
+    gatewayResults: GatewayEnforcementDetail[];
   },
   getCredential: (integrationId: string) => { username?: string; secret?: string } | null,
-  preferredSiteId?: string,
-): Promise<FirewallEnforcementResult> {
-  if (params.enforcementMode !== 'live') {
-    return {
-      enforcementMode: 'simulated',
-      ruleRef: params.ruleRef,
-      detail: 'Rollback simulado concluído (regra havia sido aplicada em modo simulado).',
-    };
-  }
-
-  const recordedGwIds = params.gatewayResults
-    ?.filter((g) => g.status === 'applied' || g.status === 'reconciled')
-    .map((g) => g.gatewayId);
-
-  const gateways = selectLiveGatewayAdapters(integrations, preferredSiteId, recordedGwIds);
-  if (gateways.length === 0) {
-    return {
-      enforcementMode: 'simulated',
-      ruleRef: params.ruleRef,
-      detail: 'Gateway Live não está mais configurado; regra marcada como revertida no estado local.',
-    };
-  }
-
-  const gatewayResults: GatewayEnforcementDetail[] = [];
-  const errors: string[] = [];
-
-  for (const gw of gateways) {
-    const creds = getCredential(gw.id) ?? {};
-    try {
-      const res =
-        gw.kind === 'openwrt-rpcd'
-          ? await rollbackOpenWrtRule(gw, params.executionId, creds, params.persistentUci)
-          : await rollbackOpnsenseRule(gw, params.targetIp, creds);
-      gatewayResults.push({
-        gatewayId: gw.id,
-        gatewayName: gw.name,
-        enforcementMode: res.enforcementMode,
-        ruleRef: res.ruleRef,
-        status: 'rolled_back',
-        detail: res.detail,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Falha no rollback.';
-      errors.push(`${gw.name}: ${msg}`);
-      gatewayResults.push({
-        gatewayId: gw.id,
-        gatewayName: gw.name,
-        enforcementMode: 'live',
-        status: 'failed',
-        detail: msg,
-      });
-    }
-  }
-
-  const succeeded = gatewayResults.filter((r) => r.status === 'rolled_back');
-  if (succeeded.length === 0) {
-    throw new Error(errors.join(' | ') || 'Falha no rollback dos gateways.');
-  }
-
-  return {
-    enforcementMode: 'live',
-    gatewayId: succeeded[0].gatewayId,
-    ruleRef: params.ruleRef,
-    gatewayResults,
-    detail:
-      errors.length === 0
-        ? succeeded.map((r) => r.detail).join(' | ')
-        : `Rollback em ${succeeded.length}/${gateways.length} gateway(s). Pendências: ${errors.join(' | ')}`,
-  };
+): Promise<GatewayEnforcementDetail[]> {
+  const gateways = selectLiveGatewayAdapters(integrations);
+  return Promise.all(
+    params.gatewayResults.map(async (previous): Promise<GatewayEnforcementDetail> => {
+      if (previous.status === 'rolled_back') return previous;
+      try {
+        const gw = gateways.find((candidate) => candidate.id === previous.gatewayId);
+        if (!gw) throw new Error('Gateway não está mais configurado em modo API Real.');
+        const creds = getCredential(gw.id) ?? {};
+        const res =
+          gw.kind === 'openwrt-rpcd'
+            ? await rollbackOpenWrtRule(gw, params.executionId, creds, params.persistentUci)
+            : await rollbackOpnsenseRule(gw, params.targetIp, creds);
+        return { ...previous, enforcementMode: 'live', status: 'rolled_back', detail: res.detail };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : 'Falha na remoção.';
+        return { ...previous, enforcementMode: 'live', status: 'failed', detail };
+      }
+    }),
+  );
 }
 
 export async function reconcileGatewayFirewallRulesLive(
@@ -667,6 +594,8 @@ export async function reconcileGatewayFirewallRulesLive(
   activeExecutions: ActionExecution[],
   getCredential: (integrationId: string) => { username?: string; secret?: string } | null,
   persistentUciDefault = false,
+  /** Lets the caller know that a rule may appear until `run` finishes. */
+  whileApplying: <T>(executionId: string, run: () => Promise<T>) => Promise<T> = (_id, run) => run(),
 ): Promise<FirewallReconciliationSummary> {
   const summary: FirewallReconciliationSummary = {
     checkedCount: 0,
@@ -683,21 +612,17 @@ export async function reconcileGatewayFirewallRulesLive(
     return summary;
   }
 
-  const nowMs = Date.now();
+  const isActive = (exec: ActionExecution) =>
+    (exec.status === 'active' || exec.status === 'verified') &&
+    (!exec.expiresAt || Date.parse(exec.expiresAt) > Date.now());
   const candidates = activeExecutions.filter((exec) => {
-    if (exec.status !== 'active' && exec.status !== 'verified') return false;
-    if (exec.enforcementMode !== 'live') return false;
+    if (!isActive(exec) || exec.enforcementMode !== 'live' || !exec.targetIp) return false;
     if (exec.actionType !== 'nftables_temp_drop' && exec.actionType !== 'isolate_iot_segment') {
       return false;
     }
-    if (!exec.targetIp) return false;
-    if (exec.expiresAt && Date.parse(exec.expiresAt) <= nowMs) return false;
-    // If gatewayResults exists and didn't target this gateway, check site match unless gatewayResults is absent
-    if (exec.gatewayResults && exec.gatewayResults.length > 0) {
-      const targeted = exec.gatewayResults.some((g) => g.gatewayId === adapter.id);
-      if (!targeted) return false;
-    }
-    return true;
+    // A gateway that never confirmed the rule must not receive it from a resync.
+    const recorded = exec.gatewayResults?.find((g) => g.gatewayId === adapter.id);
+    return recorded !== undefined && recorded.status !== 'pending';
   });
 
   if (candidates.length === 0) {
@@ -707,94 +632,59 @@ export async function reconcileGatewayFirewallRulesLive(
   const creds = getCredential(adapter.id) ?? {};
   summary.checkedCount = candidates.length;
 
-  if (adapter.kind === 'openwrt-rpcd') {
-    let stdout = '';
-    try {
-      stdout = await listOpenWrtRulesetStdout(adapter, creds);
-    } catch (err) {
-      summary.errors.push(
-        `${adapter.name}: ${err instanceof Error ? err.message : 'erro ao listar nftables'}`,
-      );
-      return summary;
+  let isPresent: (exec: ActionExecution) => boolean;
+  try {
+    if (adapter.kind === 'openwrt-rpcd') {
+      const stdout = await listOpenWrtRulesetStdout(adapter, creds);
+      isPresent = (exec) => parseOpenWrtHandlesFromStdout(stdout, exec.id).found;
+    } else {
+      const aliasIps = await listOpnsenseAliasIps(adapter, creds);
+      isPresent = (exec) => aliasIps.has(canonicalIp(exec.targetIp ?? ''));
     }
-
-    for (const exec of candidates) {
-      const present = parseOpenWrtHandlesFromStdout(stdout, exec.id);
-      if (present.found) continue;
-
-      try {
-        const reapplied = await applyOpenWrtRule(
-          adapter,
-          {
-            executionId: exec.id,
-            targetIp: exec.targetIp,
-            actionType: exec.actionType as 'nftables_temp_drop' | 'isolate_iot_segment',
-            persistentUci: exec.persistentUci ?? persistentUciDefault,
-          },
-          creds,
-        );
-        summary.reappliedExecutionIds.push(exec.id);
-        summary.details.push(
-          `${exec.id} (${exec.targetIp}) reaplicado em ${adapter.name} (${reapplied.ruleRef ?? 'inet openshield'})`,
-        );
-        exec.reconciledAt = new Date().toISOString();
-        if (reapplied.ruleRef) {
-          exec.ruleRef = reapplied.ruleRef;
-        }
-        exec.verificationDetail = `${exec.verificationDetail} · Reconciliado pós-reboot em ${adapter.name} (${reapplied.ruleRef ?? 'ok'}).`;
-        if (exec.gatewayResults) {
-          const entry = exec.gatewayResults.find((g) => g.gatewayId === adapter.id);
-          if (entry) {
-            entry.status = 'reconciled';
-            entry.ruleRef = reapplied.ruleRef;
-            entry.detail = reapplied.detail;
-          }
-        }
-      } catch (err) {
-        summary.errors.push(
-          `${exec.id} (${adapter.name}): ${err instanceof Error ? err.message : 'falha ao reaplicar'}`,
-        );
-      }
-    }
+  } catch (err) {
+    summary.errors.push(
+      `${adapter.name}: ${err instanceof Error ? err.message : 'erro ao consultar regras do gateway'}`,
+    );
     return summary;
   }
 
-  if (adapter.kind === 'opnsense-api') {
-    let aliasIps: Set<string>;
+  const updateResult = (exec: ActionExecution, patch: Partial<GatewayEnforcementDetail>) => {
+    exec.gatewayResults = exec.gatewayResults?.map((g) =>
+      g.gatewayId === adapter.id ? { ...g, ...patch } : g,
+    );
+  };
+
+  for (const exec of candidates) {
+    // The block may have ended while the gateway was being read.
+    if (isPresent(exec) || !isActive(exec)) continue;
+
+    const target: FirewallRuleTarget = {
+      executionId: exec.id,
+      targetIp: exec.targetIp,
+      actionType: exec.actionType as FirewallRuleTarget['actionType'],
+      persistentUci: exec.persistentUci ?? persistentUciDefault,
+    };
     try {
-      aliasIps = await listOpnsenseAliasIps(adapter, creds);
-    } catch (err) {
-      summary.errors.push(
-        `${adapter.name}: ${err instanceof Error ? err.message : 'erro ao consultar alias OPNsense'}`,
+      const reapplied = await whileApplying(exec.id, () =>
+        adapter.kind === 'openwrt-rpcd'
+          ? applyOpenWrtRule(adapter, target, creds)
+          : applyOpnsenseRule(adapter, target, creds),
       );
-      return summary;
-    }
+      if (!isActive(exec)) throw new Error('O bloqueio terminou durante a reaplicação.');
 
-    for (const exec of candidates) {
-      const cleanIp = normalizeIpAddress(exec.targetIp ?? '');
-      if (aliasIps.has(cleanIp)) continue;
-
-      try {
-        const reapplied = await applyOpnsenseRule(
-          adapter,
-          {
-            executionId: exec.id,
-            targetIp: exec.targetIp,
-            actionType: exec.actionType as 'nftables_temp_drop' | 'isolate_iot_segment',
-          },
-          creds,
-        );
-        summary.reappliedExecutionIds.push(exec.id);
-        summary.details.push(
-          `${exec.id} (${exec.targetIp}) restaurado em ${adapter.name} (${reapplied.ruleRef ?? OPNSENSE_ALIAS_NAME})`,
-        );
-        exec.reconciledAt = new Date().toISOString();
-        exec.verificationDetail = `${exec.verificationDetail} · Reconciliado no alias ${OPNSENSE_ALIAS_NAME} em ${adapter.name}.`;
-      } catch (err) {
-        summary.errors.push(
-          `${exec.id} (${adapter.name}): ${err instanceof Error ? err.message : 'falha ao restaurar alias'}`,
-        );
-      }
+      summary.reappliedExecutionIds.push(exec.id);
+      summary.details.push(
+        `${exec.id} (${exec.targetIp}) reaplicado em ${adapter.name} (${reapplied.ruleRef ?? 'ok'})`,
+      );
+      exec.reconciledAt = new Date().toISOString();
+      exec.ruleRef = reapplied.ruleRef ?? exec.ruleRef;
+      exec.verificationDetail = `${exec.verificationDetail} · Reconciliado em ${adapter.name} (${reapplied.ruleRef ?? 'ok'}).`;
+      updateResult(exec, { status: 'reconciled', ruleRef: reapplied.ruleRef, detail: reapplied.detail });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'falha ao reaplicar';
+      summary.errors.push(`${exec.id} (${adapter.name}): ${detail}`);
+      // The rule may exist now, so an earlier confirmation from this gateway no longer counts.
+      if (!isActive(exec)) updateResult(exec, { status: 'failed', detail });
     }
   }
 
