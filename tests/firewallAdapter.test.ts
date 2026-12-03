@@ -64,6 +64,7 @@ describe('firewallAdapter', () => {
 
     expect(() => assertValidIp('192.168.1.1; rm -rf /')).toThrow(/Endereço IP inválido/);
     expect(() => assertValidIp('999.10.10.10')).toThrow(/Endereço IP inválido/);
+    expect(() => assertValidIp('192.168.001.1')).toThrow(/Endereço IP inválido/);
     expect(() => assertValidIp('example.com')).toThrow(/Endereço IP inválido/);
   });
 
@@ -137,12 +138,9 @@ describe('firewallAdapter', () => {
         persistentUci: true,
       },
       getCred,
-      'site-hq',
     );
 
-    expect(applied.enforcementMode).toBe('live');
-    expect(applied.gatewayResults).toHaveLength(2);
-    expect(applied.gatewayResults?.every((g) => g.status === 'applied')).toBe(true);
+    expect(applied.map((g) => g.status)).toEqual(['applied', 'applied']);
     expect(ubusCalls.some((c) => c.command === 'uci' && c.params?.includes('commit'))).toBe(true);
     expect(opnsensePaths).toContain('/api/firewall/alias_util/add/openshield_blocked');
     expect(opnsensePaths).toContain('/api/firewall/filter/apply');

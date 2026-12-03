@@ -138,6 +138,7 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 | `OPENSHIELD_ADMIN_PASSWORD` | Senha do administrador definido no ambiente | Opcional. Quando definida, o login é exigido e a configuração inicial pela UI é recusada |
 | `OPENSHIELD_SESSION_SECRET` | Segredo que assina as sessões (mínimo de 16 caracteres) | Gerado e salvo no SQLite quando vazio |
 | `OPENSHIELD_INGEST_TOKEN` | Token para envio de eventos e logs | Opcional. Veja [Acesso à ingestão](#acesso-à-ingestão) |
+| `OPENSHIELD_PROTECTED_IPS` | IPs que nunca podem ser bloqueados, separados por vírgula | Vazio. No Docker, inclua o IP do host na LAN. Uma entrada inválida impede a inicialização. Veja [Endereços protegidos](#endereços-protegidos) |
 | `APP_URL` | Endereço público do painel, por exemplo `https://openshield.exemplo` | Necessário apenas atrás de um proxy que altera o cabeçalho `Host` |
 | `OPENSHIELD_OPENWRT_URL` | Fallback de URL `/ubus` do OpenWrt | Opcional (configurável na UI) |
 | `OPENSHIELD_OPENWRT_USERNAME` | Fallback de usuário RPC OpenWrt | Opcional (`openshield` ou `root`) |
@@ -152,6 +153,8 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 | `GEMINI_API_KEY` | Chave para segunda opinião opcional em nuvem | Usada só com *opt-in* manual e payload sanitizado |
 
 > **Atualização no Docker**: versões anteriores do `docker-compose.yml` ignoravam as variáveis de login, sessão, ingestão e `APP_URL`. Se elas já estiverem no seu `.env`, passam a valer após a atualização, e o painel pode começar a exigir login.
+
+> **Notas da versão**: os novos fluxos de aplicação e remoção de bloqueios foram testados apenas com serviços simulados. A verificação em um roteador e um servidor DNS reais ainda **não foi feita**. Teste primeiro em um equipamento que não esteja em produção.
 
 ### Segurança de Credenciais e Backup
 
@@ -271,6 +274,22 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
 
 ---
 
+## Endereços protegidos
+
+Um bloqueio de firewall real é recusado, sem contato com nenhum gateway, quando o alvo é:
+
+- um endereço local reservado, como `127.0.0.1`, ou um endereço da máquina do OpenShield;
+- o endereço de qualquer gateway configurado em API Real;
+- um endereço listado em `OPENSHIELD_PROTECTED_IPS`.
+
+O bloqueio também é recusado se o nome de um gateway que receberia a regra não puder ser resolvido.
+
+**No Docker**, o OpenShield não consegue descobrir o endereço que o roteador enxerga. Por isso, bloqueios reais de endereços **privados** são recusados até você definir `OPENSHIELD_PROTECTED_IPS` com o IP do host na LAN, por exemplo `OPENSHIELD_PROTECTED_IPS=192.168.1.10`. Inclua também o computador que você usa para administrar o roteador. Endereços públicos podem ser bloqueados sem essa configuração.
+
+Só pode existir um bloqueio real em andamento por endereço ou domínio. Recusas respondem `409` com o código `PROTECTED_ADDRESS` ou `BLOCK_OUTSTANDING`.
+
+---
+
 ## Remoção de bloqueios temporários
 
 Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), ele só é encerrado depois que **todos** os gateways e servidores DNS registrados confirmam que a regra não existe mais. Até lá, o OpenShield tenta de novo a cada 30 segundos, inclusive após reiniciar.
@@ -279,13 +298,14 @@ Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), el
 | --- | --- |
 | **Aplicando** | A regra está sendo enviada; o resultado ainda não é conhecido. |
 | **Verificado** | Pelo menos um serviço confirmou a regra. Falhas em outros serviços aparecem na lista. |
-| **Simulado** | Nenhuma regra real foi criada. |
+| **Simulado** | Nenhuma regra real foi criada. O incidente não é marcado como contido. |
 | **Não confirmado** | Bloqueio criado por uma versão anterior, sem registro de onde foi aplicado. |
 | **Remoção pendente** | A regra ainda pode existir. A tela mostra cada serviço não confirmado e o último erro. |
 
 - **Tentar remover agora** repete a remoção imediatamente.
 - **Encerrar manualmente** (somente Administrador) serve para um serviço que não voltará. Remova a regra nele primeiro: o OpenShield deixa de tentar, e a auditoria registra quem confirmou a limpeza. Na API: `POST /api/v1/actions/<id>/close` com `{"confirmManualCleanup": true}`.
 - **DNS**: o OpenShield só apaga regras que ele mesmo criou. Em bloqueios DNS de versões anteriores não se sabe quem criou a regra, então ele apenas consulta o servidor. Apague a regra no servidor DNS, ou encerre o bloqueio manualmente se quiser mantê-la.
+- **Falha ao aplicar**: se nenhum serviço confirmar a regra, o bloqueio não é mostrado como verificado, e o OpenShield remove o que possa ter sido aplicado.
 - **OpenWrt**: o usuário RPC precisa de `file.exec` para `nft`. Com a persistência UCI ativa, também para `uci` e `/etc/init.d/firewall`. Sem essas permissões, a remoção fica pendente.
 
 ---
