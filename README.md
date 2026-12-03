@@ -326,6 +326,17 @@ Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), el
 
   Um usuário dedicado também precisa de `list write 'openshield-fw'` em `/etc/config/rpcd`. Essa permissão deixa o usuário alterar todo o firewall e a configuração do roteador. Sem a persistência UCI, remova as linhas de `uci` e `firewall`.
 
+### Manutenção com bloqueios ativos
+
+Estas ações primeiro removem os bloqueios reais afetados. Se alguma remoção não for confirmada, a ação é recusada com `409` (`BLOCK_OUTSTANDING` e os `blockIds`), e nenhuma configuração é alterada:
+
+- limpar o inventário, carregar o cenário demo ou restaurar um backup (todos os bloqueios);
+- remover um gateway ou servidor DNS, mudá-lo para Mock, apagar sua credencial ou trocar protocolo, host ou porta da URL (apenas os bloqueios desse serviço).
+
+Um bloqueio que já foi removido não é recriado se a ação for recusada. Se o equipamento foi perdido, um administrador pode encerrar o bloqueio em **Execuções** após confirmar a limpeza manual. Novos bloqueios são recusados enquanto a manutenção espera as remoções.
+
+Mudanças manuais na lista DNS são recusadas para um domínio com bloqueio temporário em andamento. Com o Kill Switch ativo, não é possível bloquear novos domínios manualmente, mas é possível liberá-los.
+
 ### Verificação com OpenWrt real
 
 Os testes de `npm test` usam gateways simulados. Para verificar os comandos `nft` e `uci` em um OpenWrt de verdade, sem usar o seu roteador:
