@@ -51,7 +51,7 @@ description: "Task list for security and containment safety hardening"
 
 ### Tests for User Story 1
 
-- [X] T008 [P] [US1] Add failing tests in `tests/httpSecurity.test.ts` for setup with an environment admin, setup with a database admin, every row of the ingestion access table, ingestion replies without `state`, and allowed, missing, `null` and foreign `Origin` headers, as defined in `contracts/http-api.md`. Include an auditor session, which must not ingest
+- [X] T008 [P] [US1] Add failing tests in `tests/httpSecurity.test.ts` for setup with an environment admin, setup with a database admin, every row of the ingestion access table, ingestion replies without `state`, and allowed, missing, `null` and foreign `Origin` headers, as defined in `contracts/http-api.md`. Include an auditor session, which must not ingest, and paths with different letter case (FR-025)
 - [X] T009 [P] [US1] Add a failing test in `tests/deploymentSafety.test.ts` that checks `docker-compose.yml` passes the existing login, session, ingest and `APP_URL` variables listed in `contracts/configuration.md` to the main service (FR-002)
 
 ### Implementation for User Story 1
@@ -59,7 +59,7 @@ description: "Task list for security and containment safety hardening"
 - [X] T010 [P] [US1] Refuse initial setup when `isAuthConfigured()` is true in `server/auth.ts` (FR-001)
 - [X] T011 [P] [US1] Pass the existing login, session, ingest and `APP_URL` variables to the main service in `docker-compose.yml`. Do not add the OPNsense and CrowdSec credentials yet; T050 does that. Document them in `README.md` in the same change (FR-002)
 - [X] T012 [US1] Create `server/requestGuards.ts` with the same-origin check and ingest token check from `contracts/http-api.md`. Treat the `.env.example` placeholder value of `APP_URL` as unset (FR-016, FR-017)
-- [X] T013 [US1] In `server.ts`, install the same-origin guard before body parsing, apply the ingestion access table, run session ingestion with the signed-in user, and remove `state` from both ingestion replies (FR-015, FR-016, FR-017)
+- [X] T013 [US1] In `server.ts`, install the same-origin guard before body parsing, apply the ingestion access table, ignore letter case in access checks, run session ingestion with the signed-in user, and remove `state` from both ingestion replies (FR-015, FR-016, FR-017, FR-025)
 - [X] T014 [US1] Update ingestion reply types in `src/lib/api.ts`, and load state with `api.getState()` after `api.ingestLanEvents` in `src/App.tsx`. Document the new ingestion rules in `README.md` in the same change (FR-015)
 
 **Checkpoint**: US1 works alone and can be released as the MVP
@@ -74,17 +74,17 @@ description: "Task list for security and containment safety hardening"
 
 ### Tests for User Story 2
 
-- [ ] T015 [P] [US2] Add failing tests in `tests/containmentSafety.test.ts` for firewall and DNS blocks: offline expiry, rollback and kill switch, one of two confirmations, retry after restart, rollback of a DNS block while the owner has the same rule (the list status stays blocked), retry during kill switch and simulated node outage, and completion within 60 seconds using fake time (FR-004, FR-005, SC-002). Also test every conversion in "Blocks from older versions" in `data-model.md`, including that an older DNS block never causes a write, and that a simulated block stays simulated after a DNS server is added and OpenShield restarts (FR-023). Test every close-block result in `contracts/http-api.md` (FR-012)
-- [ ] T016 [P] [US2] Add failing tests in `tests/firewallAdapter.test.ts` for strict confirmation: a missing OpenWrt table confirms removal; command errors, missing credentials and timeouts do not; UCI rules and OPNsense alias entries must be absent; unrecorded gateways are never contacted; a block that ends while a gateway resync re-applies it is removed again; a resync never adds a rule for a `pending` result (FR-004)
-- [ ] T017 [P] [US2] Add failing tests in `tests/dnsSafety.test.ts` for Pi-hole, AdGuard Home and Technitium: existing block and allow rules are kept, only a rule created by OpenShield is removed, delete errors and Technitium error replies are not confirmation, an already absent rule is, and two simultaneous removals on one AdGuard server both succeed, and so do a manual and a temporary change made together (FR-004, FR-023, SC-006)
+- [ ] T015 [P] [US2] Add failing tests in `tests/containmentSafety.test.ts` for firewall and DNS blocks: offline expiry, rollback and kill switch, one of two confirmations, retry after restart, rollback of a DNS block while the owner has the same rule (the list status stays blocked), retry during kill switch and simulated node outage, and completion within 60 seconds using fake time (FR-004, FR-005, SC-002). Also test every conversion in "Blocks from older versions" in `data-model.md`, including that an older DNS block never causes a write, and that a simulated block stays simulated after a DNS server is added and OpenShield restarts (FR-023). Test that a rollback request in `removal_pending` starts an immediate retry. Test every close-block result in `contracts/http-api.md` (FR-012), and check its status codes through the real route in `tests/httpSecurity.test.ts`
+- [ ] T016 [US2] In `tests/helpers/fakeGateways.ts`, pass the method and body to `override`, so that one command or delete can fail after a successful read. Then add failing tests in `tests/firewallAdapter.test.ts` for strict confirmation: a missing OpenWrt table confirms removal; command errors, missing credentials and timeouts do not; UCI rules and OPNsense alias entries must be absent; unrecorded gateways are never contacted; a block that ends while a gateway resync re-applies it is removed again; a resync never adds a rule for a `pending` result (FR-004)
+- [ ] T017 [US2] After T016, add failing tests in `tests/dnsSafety.test.ts` for Pi-hole, AdGuard Home and Technitium: existing block and allow rules are kept, only a rule created by OpenShield is removed, delete errors and Technitium error replies are not confirmation, an already absent rule is, and two simultaneous removals on one AdGuard server both succeed, and so do a manual and a temporary change made together (FR-004, FR-023, SC-006)
 
 ### Implementation for User Story 2
 
 - [ ] T018 [US2] Implement strict removal in `server/adapters/firewallAdapter.ts` as described in section 2 of `research.md`. Return one result per recorded gateway, skip confirmed gateways, and do not throw when only some fail. Set `GatewayEnforcementDetail.status` and `GatewayEnforcementDetail.detail` according to `data-model.md` (FR-004)
 - [ ] T019 [US2] Add temporary rule functions in `server/adapters/dnsAdapters.ts` to read, add, remove and confirm a domain block for Pi-hole, AdGuard Home and Technitium, following section 2a of `research.md`, with all rule changes run through one queue per server. Return one result per server using `GatewayEnforcementDetail.status` and `GatewayEnforcementDetail.ruleCreated` as defined in `data-model.md`. Let the caller save `ruleCreated` before the write. Keep manual list changes in `pushDnsRuleLive`, but run them through the same queue (FR-004, FR-023)
-- [ ] T020 [US2] Add shared `beginRemoval` and `attemptRemoval` methods in `server/openshieldStore.ts`. Follow `data-model.md` for `ActionExecution.status`, `ActionExecution.removalReason`, `ActionExecution.removalAttempts` and `ActionExecution.nextRemovalAt`. Choose firewall or DNS removal by action type, and skip DNS results that need no removal, and only read the server when `GatewayEnforcementDetail.ruleCreated` is missing, as defined in `data-model.md`. Allow one attempt in flight per block, and release the device, incident, router attempt and displayed DNS list status only at the final status, with the list status rule in `data-model.md` (FR-004, FR-005)
+- [ ] T020 [US2] Add shared `beginRemoval` and `attemptRemoval` methods in `server/openshieldStore.ts`. Follow `data-model.md` for `ActionExecution.status`, `ActionExecution.removalReason`, `ActionExecution.removalAttempts`, `ActionExecution.nextRemovalAt` and `ActionExecution.rollbackAvailable`. Choose firewall or DNS removal by action type, and skip DNS results that need no removal, and only read the server when `GatewayEnforcementDetail.ruleCreated` is missing, as defined in `data-model.md`. Allow one attempt in flight per block, and release the device, incident, router attempt and displayed DNS list status only at the final status, with the list status rule in `data-model.md` (FR-004, FR-005)
 - [ ] T021 [US2] Convert blocks from older versions in the `server/openshieldStore.ts` constructor, following "Blocks from older versions" in `data-model.md` for `ActionExecution.status` and `GatewayEnforcementDetail.status` (FR-004, FR-023)
-- [ ] T022 [US2] Use the shared methods for expiry, `rollbackExecution` and `triggerKillSwitch` in `server/openshieldStore.ts` for firewall and DNS blocks, delete `revertLiveDnsOnExpiry` and `revertLiveFirewallOnExpiry`, start due retries from `tickTimers` before any node availability check, and write audit text that does not claim unconfirmed removal. The kill switch must not wait for offline targets (FR-004, FR-005)
+- [ ] T022 [US2] Use the shared methods for expiry, `rollbackExecution` and `triggerKillSwitch` in `server/openshieldStore.ts` for firewall and DNS blocks, delete `revertLiveDnsOnExpiry` and `revertLiveFirewallOnExpiry`, start due retries from `tickTimers` before any node availability check, and write audit text that does not claim unconfirmed removal. A rollback request in `removal_pending` starts an immediate retry. The kill switch must not wait for offline targets (FR-004, FR-005)
 - [ ] T023 [US2] In `reconcileGatewayFirewallRulesLive` in `server/adapters/firewallAdapter.ts`, skip gateways whose result is `pending`, and check that the block is still active immediately before and after re-applying it. If it ended meanwhile, mark that gateway as unconfirmed so it is removed again (FR-004)
 - [ ] T024 [P] [US2] Create `src/lib/executionStatus.ts`, a function that chooses the status label of a block from its status and enforcement mode: `applying`, `active` as not confirmed, `removal_pending`, "simulated" instead of "verified" for simulated blocks, and the existing labels. Write failing cases first in `tests/executionStatus.test.ts`. Use it in `src/components/PoliciesAuditView.tsx`, and show there each unconfirmed gateway or DNS server, its last error, and a retry button, with text in `src/i18n/locales/en.ts` and `src/i18n/locales/pt-BR.ts`. Describe the new states in `README.md` in the same change (FR-006, FR-022)
 - [ ] T025 [US2] Treat `applying`, `active` and `removal_pending` as outstanding but not verified in `src/lib/securityTimeline.ts`, `src/lib/geoThreatAnalytics.ts`, `src/lib/telemetryAnalytics.ts`, `src/components/OverviewView.tsx` and `src/components/OverviewSecurityTimelineCard.tsx`. Use `src/lib/executionStatus.ts` from T024. Show a simulated block as simulated, never as verified, and do not count it as an active firewall rule. Write failing cases first in `tests/securityTimeline.test.ts`, `tests/geoThreatAnalytics.test.ts` and `tests/telemetryAnalytics.test.ts`. Put new text in `src/i18n/locales/en.ts` and `src/i18n/locales/pt-BR.ts` after T024 (FR-006, FR-022)
@@ -106,16 +106,17 @@ description: "Task list for security and containment safety hardening"
 
 ### Tests for User Story 3
 
-- [ ] T029 [US3] Add failing tests in `tests/containmentSafety.test.ts` for every protected address source, an unresolvable selected gateway (refused) and unselected gateway (allowed), private addresses in a container without configuration, duplicate blocks, two simultaneous requests for one address, timeout after apply, restart while applying, and rollback, expiry and kill switch while applying. Test that an invalid `OPENSHIELD_PROTECTED_IPS` entry stops startup. Check that refused requests make zero gateway calls (FR-007 to FR-010, SC-003, SC-004). For DNS, through both propose and approve, test all servers failing, one of two failing, no live server, and a duplicate domain (FR-022, SC-009)
+- [ ] T029 [US3] Add failing tests in `tests/containmentSafety.test.ts` for every protected address source, an unresolvable selected gateway (refused) and unselected gateway (allowed), private addresses in a container without configuration, duplicate blocks, two simultaneous requests for one address, timeout after apply, restart while applying, and rollback, expiry and kill switch while applying. Test that an invalid `OPENSHIELD_PROTECTED_IPS` entry stops startup. Check that refused requests make zero gateway calls (FR-007 to FR-010, SC-003, SC-004). For DNS, through both propose and approve, test all servers failing, one of two failing, no live server, and a duplicate domain (FR-022, SC-009). Test that a refused L3 approval stays in `awaiting_approval`. Check the block error codes through the real routes in `tests/httpSecurity.test.ts`
 
 ### Implementation for User Story 3
 
 - [ ] T030 [P] [US3] Create `server/protectedAddresses.ts` using section 4 of `research.md` and `contracts/configuration.md`. Normalise IPv4-mapped IPv6 and reject invalid `OPENSHIELD_PROTECTED_IPS` entries at startup (FR-007, FR-008)
 - [ ] T031 [P] [US3] Add `OPENSHIELD_PROTECTED_IPS` to `docker-compose.yml` and `.env.example`, and check it in `tests/deploymentSafety.test.ts`. Document it in `README.md` in the same change (FR-007)
-- [ ] T032 [US3] Add one shared live-block method in `server/openshieldStore.ts` for firewall and DNS blocks that checks protected addresses for firewall blocks, rejects a second outstanding block for `ActionExecution.targetIp` or `ActionExecution.targetDomain` as defined in `data-model.md`, saves `ActionExecution.status` and each `GatewayEnforcementDetail.status` before any external call as defined in `data-model.md`, then applies the rule. For DNS, save `GatewayEnforcementDetail.ruleCreated` before each write as defined in `data-model.md`. Reserve the address or domain before the first `await` so simultaneous requests cannot both pass (FR-007 to FR-010, FR-023)
-- [ ] T033 [US3] Use the shared method in `blockRouterAccessAttempt`, `proposePolicyAction` and `approveL3Execution` in `server/openshieldStore.ts`, including their DNS branches, and delete `applyDnsRuleToLiveAdapters`. After applying, re-read the block and start removal if it is no longer `applying` or no target confirmed it. For live blocks, set the incident to contained, the block to verified and the displayed DNS list status to blocked only after confirmation. Label a block with no live target as simulated and save its `gatewayResults` as an empty list, and name partial failures (FR-009, FR-022)
+- [ ] T032 [US3] Add one shared live-block method in `server/openshieldStore.ts` for firewall and DNS blocks that checks protected addresses for firewall blocks, rejects a second outstanding block for `ActionExecution.targetIp` or `ActionExecution.targetDomain` as defined in `data-model.md`, saves `ActionExecution.status`, `ActionExecution.rollbackAvailable` and each `GatewayEnforcementDetail.status` before any external call as defined in `data-model.md`, then applies the rule. For DNS, save `GatewayEnforcementDetail.ruleCreated` before each write as defined in `data-model.md`. Reserve the address or domain before the first `await` so simultaneous requests cannot both pass (FR-007 to FR-010, FR-023)
+- [ ] T033 [US3] Use the shared method in `blockRouterAccessAttempt`, `proposePolicyAction` and `approveL3Execution` in `server/openshieldStore.ts`, including their DNS branches, and delete `applyDnsRuleToLiveAdapters`. A refused L3 approval stays in `awaiting_approval`. After applying, re-read the block and start removal if it is no longer `applying` or no target confirmed it. For live blocks, set the incident to contained, the block to verified and the displayed DNS list status to blocked only after confirmation. Label a block with no live target as simulated and save its `gatewayResults` as an empty list, and name partial failures (FR-009, FR-022)
 - [ ] T034 [US3] On startup, move saved `applying` blocks to removal in the `server/openshieldStore.ts` constructor, following `ActionExecution.status` and `ActionExecution.removalReason` in `data-model.md` (FR-005, FR-009)
 - [ ] T035 [US3] Return the block error codes from `contracts/http-api.md` in the propose, approve and router block routes in `server.ts`, and stop the server with a clear message for an invalid protected address (FR-007, FR-008, FR-010)
+- [ ] T056 [US3] Before releasing US2 and US3, run the real device check in `specs/001-harden-security-containment/quickstart.md` on a spare router and DNS server. If none is available, state in the release notes in `README.md` that it was not done
 
 **Checkpoint**: No tested apply failure leaves a possible rule without a record or a false "verified"
 
@@ -178,7 +179,7 @@ description: "Task list for security and containment safety hardening"
 - [ ] T052 [P] Review `README.md` as a whole, and add the upgrade and rollback notes from `plan.md` that no earlier task covered
 - [ ] T053 [P] Update `PLAN.md` to remove completed or outdated items, and track the known constitution violations left out of this feature, including audit findings 13-19
 - [ ] T054 Run every automated, access and private file check in `specs/001-harden-security-containment/quickstart.md`, including `npm run lint`, `npm test`, `npm run build` and the Python tests (SC-001, SC-007, SC-008)
-- [ ] T055 Run the real device check in `specs/001-harden-security-containment/quickstart.md` on a spare router and DNS server. If none is available, state in the release notes in `README.md` that it was not done
+- [ ] T055 Before the full release, repeat the real device check in `specs/001-harden-security-containment/quickstart.md` on a spare router and DNS server. If none is available, state in the release notes in `README.md` that it was not done
 
 ---
 
@@ -198,7 +199,7 @@ All stories ──> Polish
 
 | Story | Requirements |
 |---|---|
-| US1 | FR-001, 002 (login and ingest settings), 015, 016, 017 |
+| US1 | FR-001, 002 (login and ingest settings), 015, 016, 017, 025 |
 | Foundational | FR-003 |
 | US2 | FR-004, 005, 006, 012, 023 |
 | US3 | FR-007, 008, 009, 010, 022 |
@@ -217,7 +218,7 @@ All stories ──> Polish
 ```text
 Setup: T001, T002
 US1:   T008, T009; then T010, T011
-US2:   T015, T016, T017; then T024, followed by T025, alongside the server work; T028 after T025 and T027
+US2:   T015, T016; T017 after T016; then T024, followed by T025, alongside the server work; T028 after T025 and T027
 US3:   T030, T031 after T029
 US5:   T041, T042, T043; T044 after T043; then T048, T051
 Polish: T052, T053
@@ -233,11 +234,12 @@ Polish: T052, T053
 ### Incremental Delivery
 
 1. Do T002, T006, T007, T044 and T051 next, in that order. They are small and stop rule loss and publication of private files.
-2. Complete Phase 2, US2 and US3, and release them together. Do not use live blocking until both are done.
+2. Complete Phase 2, US2 and US3, including the device check in T056, and release them together. Do not use live blocking until both are done.
 3. Complete US4, then US5.
 4. Finish Phase 8 before a full release.
 
 ## Notes
 
+- T056 was added after work began. It keeps its number, because commits already refer to the other task IDs. Follow the order in this file.
 - Commit after each task or small group, and never commit a real address, device name or secret.
 - Tests must not contact real gateways or DNS servers.

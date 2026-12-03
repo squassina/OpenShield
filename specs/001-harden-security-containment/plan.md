@@ -26,7 +26,7 @@ Fix audit findings 1-12. Access fixes are small guards at the HTTP boundary. Enf
 
 **Constraints**: One server process; gateway calls time out after 5 seconds; removal must continue during the kill switch and simulated node outage
 
-**Scale/Scope**: A few users, up to about 100 devices and a few gateways; 24 requirements
+**Scale/Scope**: A few users, up to about 100 devices and a few gateways; 25 requirements
 
 ## Constitution Check
 
@@ -81,7 +81,7 @@ src/
 ├── types/openshield.ts            # new states and fields
 ├── lib/executionStatus.ts         # NEW: which status label a block gets
 ├── lib/                           # API client, timeline, telemetry and threat map status handling
-├── components/                    # PoliciesAuditView, OverviewView, OverviewSecurityTimelineCard
+├── components/                    # PoliciesAuditView, OverviewView, OverviewSecurityTimelineCard, IntegrationsView
 ├── App.tsx                        # ingestion caller reloads state
 └── i18n/locales/                  # en and pt-BR
 node-fastapi/
@@ -98,7 +98,7 @@ tests/
 ├── credentialSafety.test.ts       # NEW: credential destinations
 ├── deploymentSafety.test.ts       # NEW: Compose variables, tracked private files
 └── firewallAdapter.test.ts        # updated
-docker-compose.yml, .env.example, .gitignore, README.md, PLAN.md
+docker-compose.yml, Dockerfile, .env.example, .gitignore, README.md, PLAN.md
 public/assets/aistudio/            # deleted
 .openshield-data/                  # removed from version control
 ```
@@ -107,13 +107,13 @@ public/assets/aistudio/            # deleted
 
 ## Delivery Order
 
-Write each step's failing check first. Each step can ship alone, except that step 4 (US2 and US3 in tasks.md) is one release: the new removal needs the records made by the new apply. Step 5 belongs to the same release.
+Write each step's failing check first. Each step can ship alone, except that step 4 (US2 and US3 in tasks.md) is one release: the new removal needs the records made by the new apply. Step 5 belongs to the same release. Before that release, run the real device check or state in the release notes that it was not done.
 
 | Step | Work | Requirements | Findings | Check |
 |---|---|---|---|---|
 | 1 | Setup guard, AdGuard read failure, Compose login, ingest and `APP_URL` variables | FR-001, 002, 003 | 1, 2, 3 | `httpSecurity`, `dnsSafety`, `deploymentSafety` |
 | 2 | Remove private files and ignore runtime data | FR-020 | 10 | `deploymentSafety` |
-| 3 | Same-origin guard, ingest access and replies | FR-015, 016, 017 | 8, 9 | `httpSecurity` |
+| 3 | Same-origin guard, ingest access and replies | FR-015, 016, 017, 025 | 8, 9 | `httpSecurity` |
 | 4 | Save-first firewall and DNS blocks, confirmed removal, retries, manual close, honest status, UI states | FR-004, 005, 006, 009, 010, 012, 022, 023 | 4, 5, 12 | `containmentSafety`, `firewallAdapter`, `dnsSafety`, `executionStatus` |
 | 5 | Protected addresses | FR-007, 008 | 5 | `containmentSafety` |
 | 6 | Maintenance guards and manual DNS change guard | FR-011, 024 | 6 | `containmentSafety` |

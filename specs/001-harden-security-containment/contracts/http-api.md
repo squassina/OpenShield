@@ -52,6 +52,8 @@ Applies to proposing, approving, and router-attempt blocking.
 | No live gateway or DNS server confirms the apply | Existing error status; the incident is not contained. The block is visible as `removal_pending`, or final if no rule can exist |
 | Some confirm and others fail | Success; `gatewayResults` names each failure |
 
+An L3 approval refused with `PROTECTED_ADDRESS` or `BLOCK_OUTSTANDING` leaves the request in `awaiting_approval`. If the apply was attempted and failed, the request is used up and a new one is needed.
+
 `POST /api/v1/actions/:id/rollback` returns `200` with the workspace. The block is either final or `removal_pending`. Calling it again while pending requests an immediate retry.
 
 `POST /api/v1/kill-switch` activates immediately and does not fail because a gateway or DNS server is offline.
