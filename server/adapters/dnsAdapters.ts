@@ -550,17 +550,17 @@ export async function pushDnsRuleLive(
       headers.Authorization = `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
     }
 
-    let currentRules: string[] = [];
-    try {
-      const fRes = await boundedFetchJson<{ user_rules?: string[] }>(
-        `${baseUrl}/control/filtering/status`,
-        { headers, timeoutMs: 4000 },
+    // set_rules replaces the whole list, so nothing is written unless the current list was read.
+    const current = await boundedFetchJson<{ user_rules?: string[] | null } | null>(
+      `${baseUrl}/control/filtering/status`,
+      { headers, timeoutMs: 4000 },
+    );
+    // AdGuard Home is written in Go, which can send an empty list as null.
+    const currentRules = current.data?.user_rules === null ? [] : current.data?.user_rules;
+    if (!current.ok || !Array.isArray(currentRules)) {
+      throw new Error(
+        `${adapterName}: não foi possível ler as regras atuais (HTTP ${current.status}). Nenhuma regra foi alterada.`,
       );
-      if (fRes.ok && Array.isArray(fRes.data.user_rules)) {
-        currentRules = fRes.data.user_rules;
-      }
-    } catch {
-      // Fallback to empty base rules if status check fails
     }
 
     const blockRule = `||${domain}^`;
