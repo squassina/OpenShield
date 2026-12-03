@@ -46,6 +46,8 @@ const KNOWN_EVENT_TYPES: string[] = [
   'action.verified',
   'action.expired',
   'action.rolled_back',
+  'action.removal_pending',
+  'action.closed_manually',
   'kill_switch.triggered',
   'kill_switch.reset',
   'notification.added',

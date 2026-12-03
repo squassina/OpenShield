@@ -369,6 +369,12 @@ export const api = {
       method: 'POST',
     }),
 
+  closeExecution: (executionId: string) =>
+    requestJson<WorkspaceState>(`/api/v1/actions/${executionId}/close`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmManualCleanup: true }),
+    }),
+
   triggerKillSwitch: (active: boolean) =>
     requestJson<WorkspaceState>('/api/v1/kill-switch', {
       method: 'POST',

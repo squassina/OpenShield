@@ -7,6 +7,7 @@ import type {
   RouterAccessAttempt,
   WorkspaceState,
 } from '../types/openshield';
+import { isOutstandingBlock } from './executionStatus';
 
 export type TelemetryWindow = '15m' | '1h' | '24h';
 
@@ -269,8 +270,9 @@ export function buildTelemetrySummary(
   // 4. Firewall Containment Executions (nftables drop / IoT isolation / DNS blocks)
   let activeFirewallRulesCount = 0;
   for (const exec of scopedExecutions) {
+    if (exec.enforcementMode === 'simulated') continue;
     if (
-      (exec.status === 'active' || exec.status === 'verified') &&
+      isOutstandingBlock(exec) &&
       (exec.actionType === 'nftables_temp_drop' || exec.actionType === 'isolate_iot_segment')
     ) {
       activeFirewallRulesCount += 1;

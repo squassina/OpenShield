@@ -37,7 +37,7 @@ it('applies and removes a block on OpenWrt and OPNsense', async () => {
 
   await rollbackFirewallRuleLive(
     gateways,
-    { ...block, enforcementMode: 'live', gatewayResults: applied.gatewayResults },
+    { ...block, gatewayResults: applied.gatewayResults ?? [] },
     () => credentials,
   );
   expect(openwrt.nftRules).toEqual([]);

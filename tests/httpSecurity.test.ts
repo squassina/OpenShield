@@ -1,5 +1,11 @@
+import fs from 'node:fs';
 import { request } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { OpenShieldStore } from '../server/openshieldStore.ts';
+import { SqlitePersistence } from '../server/persistence.ts';
+import type { WorkspaceState } from '../src/types/openshield.ts';
 import { startTestServer, type TestServer } from './helpers/testServer.ts';
 
 const PASSWORD = 'StrongPass!123';
@@ -241,5 +247,51 @@ describe('initial setup', () => {
     } finally {
       await server.stop();
     }
+  });
+});
+
+describe('manual close of a block', () => {
+  let server: TestServer;
+  let dir: string;
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openshield-close-'));
+    const dbPath = path.join(dir, 'openshield.sqlite3');
+    const persistence = new SqlitePersistence(dbPath);
+    const state = new OpenShieldStore(persistence).getState();
+    state.context.profile = 'business';
+    state.executions = ['act-1', 'act-2'].map((id) => ({
+      id,
+      status: id === 'act-1' ? 'removal_pending' : 'expired',
+      removalReason: 'expired',
+      // Far in the future, so the server never tries to contact the gateway.
+      nextRemovalAt: '2999-01-01T00:00:00.000Z',
+      enforcementMode: 'live',
+      actionType: 'nftables_temp_drop',
+      gatewayResults: [{ gatewayId: 'gone', gatewayName: 'gone', enforcementMode: 'live', status: 'failed', detail: '' }],
+    })) as WorkspaceState['executions'];
+    persistence.saveSnapshot(state);
+    server = await startTestServer({ OPENSHIELD_DB_PATH: dbPath });
+  });
+  afterAll(async () => {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('returns the documented status codes', async () => {
+    const close = (id: string, confirmManualCleanup?: unknown) =>
+      send(server, 'POST', `/api/v1/actions/${id}/close`, { confirmManualCleanup });
+    const setRole = (simulatedRole: string) => send(server, 'PATCH', '/api/v1/context', { simulatedRole });
+
+    await setRole('operator');
+    expect((await close('act-1', true)).status).toBe(403);
+    await setRole('admin');
+    expect((await close('act-1')).status).toBe(400);
+    expect((await close('act-1', 'true')).status).toBe(400);
+    expect((await close('missing', true)).status).toBe(404);
+    expect((await close('act-2', true)).status).toBe(409);
+    const closed = await close('act-1', true);
+    expect(closed.status).toBe(200);
+    expect(closed.json.executions[0].status).toBe('expired');
+    expect((await close('act-1', true)).status).toBe(409);
   });
 });

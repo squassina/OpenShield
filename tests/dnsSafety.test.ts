@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { pushDnsRuleLive } from '../server/adapters/dnsAdapters.ts';
+import type { GatewayEnforcementDetail, IntegrationAdapter } from '../src/types/openshield.ts';
+import { addTemporaryDnsBlock, pushDnsRuleLive, removeTemporaryDnsBlock } from '../server/adapters/dnsAdapters.ts';
 import { FakeNetwork, type FakeGateway } from './helpers/fakeGateways.ts';
 
 const OWNER_RULES = ['||owner-blocked.test^', '@@||owner-allowed.test^', '! owner comment'];
@@ -50,4 +51,145 @@ describe('AdGuard Home custom rules', () => {
     await push('blocked');
     expect(adguard.adguardRules).toEqual(['||ads.test^']);
   });
+});
+
+type RuleState = 'blocked' | 'allowed' | 'disabled';
+const servers: Array<{
+  kind: string;
+  fake: 'pihole' | 'adguard' | 'technitium';
+  set: (server: FakeGateway, state: RuleState) => void;
+  isBlocked: (server: FakeGateway) => boolean;
+  isDelete: (path: string, method: string, body: any) => boolean;
+  isRead: (path: string, method: string) => boolean;
+}> = [
+  {
+    kind: 'pihole-v6',
+    fake: 'pihole',
+    set: (s, state) =>
+      s.piholeRules.set(`${state === 'allowed' ? 'allow' : 'deny'}/ads.test`, {
+        enabled: state !== 'disabled',
+        comment: 'owner',
+      }),
+    isBlocked: (s) => s.piholeRules.has('deny/ads.test'),
+    isDelete: (path, method) => method === 'DELETE' && path.includes('/domains/'),
+    isRead: (path, method) => method === 'GET' && path.includes('/domains/'),
+  },
+  {
+    kind: 'adguard-home',
+    fake: 'adguard',
+    set: (s, state) => s.adguardRules.push(state === 'allowed' ? '@@||ads.test^' : '||ads.test^'),
+    isBlocked: (s) => s.adguardRules.includes('||ads.test^'),
+    isDelete: (path, _method, body) => path.endsWith('set_rules') && !body.rules.includes('||ads.test^'),
+    isRead: (path) => path.endsWith('/filtering/status'),
+  },
+  {
+    kind: 'technitium-dns',
+    fake: 'technitium',
+    set: (s, state) => (state === 'allowed' ? s.technitiumAllowed : s.technitiumBlocked).add('ads.test'),
+    isBlocked: (s) => s.technitiumBlocked.has('ads.test'),
+    isDelete: (path) => path.endsWith('/blocked/delete'),
+    isRead: (path) => path.endsWith('/list'),
+  },
+];
+
+describe.each(servers)('temporary block on $kind', ({ kind, fake, set, isBlocked, isDelete, isRead }) => {
+  let server: FakeGateway;
+  beforeEach(() => {
+    const network = new FakeNetwork();
+    server = network.add(fake, 'http://dns.test');
+    vi.stubGlobal('fetch', network.fetch);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const adapter = { id: 'dns', name: 'DNS', kind, liveEndpointUrl: 'http://dns.test' } as IntegrationAdapter;
+  const credentials = { username: 'user', secret: 'secret' };
+  const add = (beforeWrite = () => {}, domain = 'ads.test') =>
+    addTemporaryDnsBlock(adapter, domain, credentials, beforeWrite);
+  const remove = (result: GatewayEnforcementDetail, domain = 'ads.test') =>
+    removeTemporaryDnsBlock(adapter, domain, result, credentials);
+
+  it('is announced before the write, and removed afterwards', async () => {
+    const beforeWrite = vi.fn(() => expect(server.writes).toEqual([]));
+    const result = await add(beforeWrite);
+    expect(result).toMatchObject({ status: 'applied', ruleCreated: true });
+    expect(beforeWrite).toHaveBeenCalledOnce();
+    expect(isBlocked(server)).toBe(true);
+
+    expect((await remove(result)).status).toBe('rolled_back');
+    expect(isBlocked(server)).toBe(false);
+    // A rule that is already gone is confirmed without another write.
+    const writes = server.writes.length;
+    expect((await remove(result)).status).toBe('rolled_back');
+    expect(server.writes).toHaveLength(writes);
+  });
+
+  it("keeps the owner's block", async () => {
+    set(server, 'blocked');
+    const result = await add();
+    expect(result).toMatchObject({ status: 'applied', ruleCreated: false });
+    await remove(result);
+    expect(isBlocked(server)).toBe(true);
+    expect(server.writes).toEqual([]);
+  });
+
+  it("never overrides the owner's allow rule", async () => {
+    set(server, 'allowed');
+    expect(await add()).toMatchObject({ status: 'failed', ruleCreated: false });
+    expect(server.writes).toEqual([]);
+  });
+
+  it('changes nothing when the current rules cannot be read', async () => {
+    server.override = (path, method) => (isRead(path, method) ? { status: 500 } : undefined);
+    expect(await add()).toMatchObject({ status: 'failed', ruleCreated: false });
+    expect(server.writes).toEqual([]);
+  });
+
+  it('counts a lost reply as possibly created', async () => {
+    server.mode = 'timeout_after_apply';
+    expect(await add()).toMatchObject({ status: 'failed', ruleCreated: true });
+  });
+
+  it('is not confirmed as removed after an error', async () => {
+    const result = await add();
+    const errors = [{ status: 500 }, { json: {} }, { json: { status: 'error', errorMessage: 'no access' } }];
+    for (const reply of errors) {
+      server.override = (path, method, body) => (isDelete(path, method, body) ? reply : undefined);
+      expect((await remove(result)).status).toBe('failed');
+      server.override = (path, method) => (isRead(path, method) ? reply : undefined);
+      expect((await remove(result)).status).toBe('failed');
+    }
+    expect(isBlocked(server)).toBe(true);
+  });
+
+  it('is only read when the creator of the rule is unknown', async () => {
+    const { ruleCreated: _unknown, ...older } = await add();
+    const writes = server.writes.length;
+    expect((await remove(older)).status).toBe('failed');
+    expect(server.writes).toHaveLength(writes);
+    expect(isBlocked(server)).toBe(true);
+  });
+
+  it('does not lose simultaneous changes', async () => {
+    const [first, second] = await Promise.all([add(), add(undefined, 'two.test')]);
+    await Promise.all([
+      remove(first),
+      remove(second, 'two.test'),
+      pushDnsRuleLive(kind, 'DNS', 'http://dns.test/', 'manual.test', 'blocked', credentials),
+    ]);
+    expect(server.adguardRules).toEqual(fake === 'adguard' ? ['||manual.test^'] : []);
+    expect([...server.piholeRules.keys()]).toEqual(fake === 'pihole' ? ['deny/manual.test'] : []);
+    expect([...server.technitiumBlocked]).toEqual(fake === 'technitium' ? ['manual.test'] : []);
+  });
+});
+
+it('leaves a disabled Pi-hole rule alone', async () => {
+  const network = new FakeNetwork();
+  const server = network.add('pihole', 'http://dns.test');
+  server.piholeRules.set('deny/ads.test', { enabled: false, comment: 'owner' });
+  vi.stubGlobal('fetch', network.fetch);
+  const adapter = { id: 'dns', name: 'DNS', kind: 'pihole-v6', liveEndpointUrl: 'http://dns.test' } as IntegrationAdapter;
+  const result = await addTemporaryDnsBlock(adapter, 'ads.test', { secret: 'secret' }, () => {});
+  vi.unstubAllGlobals();
+  expect(result).toMatchObject({ status: 'failed', ruleCreated: false });
+  expect(server.writes).toEqual([]);
 });
