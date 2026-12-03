@@ -154,7 +154,7 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 
 > **Atualização no Docker**: versões anteriores do `docker-compose.yml` ignoravam as variáveis de login, sessão, ingestão e `APP_URL`. Se elas já estiverem no seu `.env`, passam a valer após a atualização, e o painel pode começar a exigir login.
 
-> **Notas da versão**: os novos fluxos de aplicação e remoção de bloqueios foram testados apenas com serviços simulados. A verificação em um roteador e um servidor DNS reais ainda **não foi feita**. Teste primeiro em um equipamento que não esteja em produção.
+> **Notas da versão**: a aplicação, a expiração com o serviço fora do ar e a remoção de bloqueios foram verificadas com OpenWrt 25.12.6 em uma máquina virtual (com e sem persistência UCI) e com AdGuard Home v1.0.1 e Pi-hole FTL v6.9 em contêineres. No AdGuard Home, uma mudança levou até 2 segundos para valer nas respostas DNS. **Não foram verificados**: OPNsense real, roteadores físicos e o descarte de tráfego real pelas regras. Teste primeiro em um equipamento que não esteja em produção.
 
 ### Segurança de Credenciais e Backup
 
@@ -306,7 +306,49 @@ Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), el
 - **Encerrar manualmente** (somente Administrador) serve para um serviço que não voltará. Remova a regra nele primeiro: o OpenShield deixa de tentar, e a auditoria registra quem confirmou a limpeza. Na API: `POST /api/v1/actions/<id>/close` com `{"confirmManualCleanup": true}`.
 - **DNS**: o OpenShield só apaga regras que ele mesmo criou. Em bloqueios DNS de versões anteriores não se sabe quem criou a regra, então ele apenas consulta o servidor. Apague a regra no servidor DNS, ou encerre o bloqueio manualmente se quiser mantê-la.
 - **Falha ao aplicar**: se nenhum serviço confirmar a regra, o bloqueio não é mostrado como verificado, e o OpenShield remove o que possa ter sido aplicado.
-- **OpenWrt**: o usuário RPC precisa de `file.exec` para `nft`. Com a persistência UCI ativa, também para `uci` e `/etc/init.d/firewall`. Sem essas permissões, a remoção fica pendente.
+- **OpenWrt**: o usuário RPC precisa de `file.exec` para `nft`. Com a persistência UCI ativa, também para `uci` e `/etc/init.d/firewall`. Sem essas permissões, novos bloqueios falham e a remoção fica pendente. Uma instalação padrão recusa esses comandos **até para o `root`**. Crie `/usr/share/rpcd/acl.d/openshield-fw.json` no roteador e execute `/etc/init.d/rpcd restart`:
+
+  ```json
+  {
+    "openshield-fw": {
+      "description": "OpenShield temporary firewall blocks",
+      "write": {
+        "ubus": { "file": ["exec"] },
+        "file": {
+          "/usr/sbin/nft": ["exec"],
+          "/sbin/uci": ["exec"],
+          "/etc/init.d/firewall": ["exec"]
+        }
+      }
+    }
+  }
+  ```
+
+  Um usuário dedicado também precisa de `list write 'openshield-fw'` em `/etc/config/rpcd`. Essa permissão deixa o usuário alterar todo o firewall e a configuração do roteador. Sem a persistência UCI, remova as linhas de `uci` e `firewall`.
+
+### Verificação com OpenWrt real
+
+Os testes de `npm test` usam gateways simulados. Para verificar os comandos `nft` e `uci` em um OpenWrt de verdade, sem usar o seu roteador:
+
+```bash
+npm run check:openwrt             # versão padrão do script
+npm run check:openwrt -- 24.10.4  # outra versão do OpenWrt
+```
+
+Requisitos: Linux, Node.js 22.18 ou mais recente, dependências instaladas e `qemu-system-x86_64`. Com acesso a `/dev/kvm`, leva cerca de 4 minutos. Sem KVM, funciona por emulação, mais devagar. A internet só é usada no primeiro uso de cada versão.
+
+O que o script `scripts/check-openwrt.ts` faz:
+
+1. Baixa a imagem oficial do OpenWrt, confere o SHA-256 e a guarda em `node_modules/.cache/openwrt`.
+2. Inicia uma máquina virtual descartável. Ela não acessa a rede, só a API dela é exposta em `127.0.0.1`, e nada é gravado na imagem.
+3. Pelo console do roteador, cria um usuário dedicado e instala as permissões `openshield-fw` **lidas deste README**.
+4. Inicia o OpenShield com um banco temporário e, sem e com persistência UCI:
+   - bloqueia um IP de teste, desconecta o roteador até o bloqueio expirar, reconecta e exige a remoção em até 60 segundos;
+   - cria outro bloqueio e o remove manualmente.
+5. Confere cada etapa no console do roteador, sem depender do OpenShield: tabela `openshield`, firewall em execução (`fw4`) e configuração UCI.
+6. Remove a máquina virtual e os dados temporários, mesmo em caso de falha ou `Ctrl+C`.
+
+O resultado é `PASSED` com código de saída `0`, ou `FAILED` com o motivo e código `1`. Execute antes de lançar mudanças em `server/adapters/firewallAdapter.ts` ou na aplicação e remoção de bloqueios. O script não verifica OPNsense, servidores DNS nem o descarte de tráfego real.
 
 ---
 
