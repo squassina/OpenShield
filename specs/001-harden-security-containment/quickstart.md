@@ -92,4 +92,6 @@ docker compose -p openshield-check down -v
 
 ## Real device check before release
 
+For OpenWrt, `npm run check:openwrt` does this in a disposable VM. `README.md` describes the requirements and steps under "Verificação com OpenWrt real". Check OPNsense and DNS servers by hand:
+
 On a spare OpenWrt or OPNsense device, block a test address, disconnect the gateway until the block expires, then reconnect it. The rule must disappear within 60 seconds. Repeat with a test domain on a spare DNS server. Automated tests cannot prove router-specific command behaviour.
