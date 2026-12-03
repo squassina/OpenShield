@@ -899,7 +899,7 @@ export default function App() {
                       ? t('toasts.eventCorrelated', { id: createdId })
                       : t('toasts.eventIngestedOk'),
                   );
-                  return res.state;
+                  return api.getState();
                 })
               }
               onTestBadProvenance={() =>

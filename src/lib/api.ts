@@ -114,7 +114,6 @@ export const api = {
     requestJson<{
       count: number;
       statuses: { eventId: string; status: string; correlatedIncidentId: string | null }[];
-      state: WorkspaceState;
     }>('/api/v1/ingest/events', {
       method: 'POST',
       body: JSON.stringify({ events }),
@@ -133,7 +132,7 @@ export const api = {
       occurredAt?: string;
     }>;
   }) =>
-    requestJson<{ acceptedEntries: number; eventsIngested: number; state: WorkspaceState }>(
+    requestJson<{ acceptedEntries: number; eventsIngested: number }>(
       '/api/v1/ingest/router-logs',
       {
         method: 'POST',

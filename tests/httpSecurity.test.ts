@@ -1,0 +1,245 @@
+import { request } from 'node:http';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startTestServer, type TestServer } from './helpers/testServer.ts';
+
+const PASSWORD = 'StrongPass!123';
+const TOKEN = 'test-ingest-token';
+const SOURCE = 'ids-test';
+
+type Headers = Record<string, string>;
+
+/** node:http instead of fetch, because fetch does not allow setting Host. */
+function send(
+  server: TestServer,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Headers = {},
+): Promise<{ status: number; cookie: string; json: any }> {
+  const payload = typeof body === 'string' ? body : JSON.stringify(body ?? {});
+  return new Promise((resolve, reject) => {
+    const req = request(
+      server.url + path,
+      { method, headers: { 'Content-Type': 'application/json', ...headers } },
+      (res) => {
+        let text = '';
+        res.on('data', (chunk) => (text += chunk));
+        res.on('end', () => {
+          let json: any = null;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            // Not a JSON reply.
+          }
+          resolve({
+            status: res.statusCode ?? 0,
+            cookie: res.headers['set-cookie']?.[0]?.split(';')[0] ?? '',
+            json,
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(method === 'GET' ? undefined : payload);
+  });
+}
+
+async function login(server: TestServer, username: string): Promise<Headers> {
+  const res = await send(server, 'POST', '/api/v1/auth/login', { username, password: PASSWORD });
+  expect(res.status).toBe(200);
+  return { Cookie: res.cookie };
+}
+
+async function registerSource(server: TestServer, headers: Headers = {}): Promise<void> {
+  const res = await send(
+    server,
+    'POST',
+    '/api/v1/integrations',
+    { id: SOURCE, name: 'IDS', domain: 'ids', kind: 'suricata-eve', liveEndpointUrl: '' },
+    headers,
+  );
+  expect(res.status).toBeLessThan(300);
+}
+
+const event = {
+  schemaVersion: 'openshield.event.v1',
+  sourceIntegrationId: SOURCE,
+  eventType: 'ids.alert',
+  severity: 'low',
+  summary: 'test',
+};
+const ingestEvents = (server: TestServer, headers: Headers = {}) =>
+  send(server, 'POST', '/api/v1/ingest/events', { events: [event] }, headers);
+const ingestLogs = (server: TestServer, headers: Headers = {}) =>
+  send(
+    server,
+    'POST',
+    `/api/v1/ingest/router-logs?sourceIntegrationId=${SOURCE}`,
+    'Jan  1 00:00:00 router dropbear[1]: Bad password attempt for root from 203.0.113.9:4000',
+    { 'Content-Type': 'text/plain', ...headers },
+  );
+
+describe('login off, no ingest token', () => {
+  let server: TestServer;
+  beforeAll(async () => {
+    server = await startTestServer({ APP_URL: 'https://shield.example' });
+    await registerSource(server);
+  });
+  afterAll(() => server?.stop());
+
+  it('keeps ingestion open and returns only the processing result', async () => {
+    const events = await ingestEvents(server);
+    expect(events.status).toBe(201);
+    expect(Object.keys(events.json).sort()).toEqual(['count', 'statuses']);
+    expect(events.json.statuses[0]).toMatchObject({ status: 'accepted' });
+
+    const logs = await ingestLogs(server);
+    expect(logs.status).toBe(202);
+    expect(Object.keys(logs.json).sort()).toEqual(['acceptedEntries', 'eventsIngested']);
+    expect(logs.json.acceptedEntries).toBe(1);
+  });
+
+  it('refuses cross-site changes and leaves the workspace unchanged', async () => {
+    const ownHost = new URL(server.url).host;
+    for (const origin of ['https://evil.example', 'null', 'not a url', `ftp://${ownHost}`, 'http://127.0.0.1:1']) {
+      const res = await send(server, 'POST', '/api/v1/workspace/reset', {}, { Origin: origin });
+      expect(res.status, origin).toBe(403);
+      expect(res.json.code).toBe('CROSS_ORIGIN');
+    }
+    const upperCase = await send(server, 'POST', '/API/v1/workspace/reset', {}, { Origin: 'null' });
+    expect(upperCase.status).toBe(403);
+
+    const state = await send(server, 'GET', '/api/v1/state');
+    expect(state.json.integrations.map((i: { id: string }) => i.id)).toContain(SOURCE);
+  });
+
+  it('checks the origin before reading the body', async () => {
+    const res = await send(server, 'POST', '/api/v1/workspace/restore', '{broken', {
+      Origin: 'https://evil.example',
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it('accepts changes without Origin, from the same host and from APP_URL', async () => {
+    const ownOrigins: Headers[] = [
+      {},
+      { Origin: server.url },
+      { Origin: 'https://shield.example' },
+      // HTTPS proxy that keeps Host, with the default port written out.
+      { Origin: 'https://proxy.example', Host: 'proxy.example:443' },
+    ];
+    for (const headers of ownOrigins) {
+      const res = await send(server, 'PATCH', '/api/v1/context', { profile: 'residential' }, headers);
+      expect(res.status, JSON.stringify(headers)).toBe(200);
+    }
+  });
+});
+
+describe('login off, ingest token configured', () => {
+  let server: TestServer;
+  beforeAll(async () => {
+    server = await startTestServer({ OPENSHIELD_INGEST_TOKEN: TOKEN });
+    await registerSource(server);
+  });
+  afterAll(() => server?.stop());
+
+  it('requires the token in either header', async () => {
+    expect((await ingestEvents(server)).status).toBe(401);
+    expect((await ingestLogs(server)).status).toBe(401);
+    expect((await ingestEvents(server, { 'X-OpenShield-Ingest-Token': 'wrong' })).status).toBe(401);
+    expect((await ingestEvents(server, { 'X-OpenShield-Ingest-Token': TOKEN })).status).toBe(201);
+    expect((await ingestLogs(server, { Authorization: `Bearer ${TOKEN}` })).status).toBe(202);
+  });
+
+  it('does not let a differently cased path skip the token', async () => {
+    const res = await send(server, 'POST', '/api/v1/INGEST/events', { events: [event] });
+    expect(res.status).toBe(401);
+  });
+});
+
+for (const token of ['', TOKEN]) {
+  describe(`environment admin, ${token ? 'with' : 'without'} ingest token`, () => {
+    let server: TestServer;
+    let admin: Headers;
+    beforeAll(async () => {
+      server = await startTestServer({
+        OPENSHIELD_ADMIN_PASSWORD: PASSWORD,
+        OPENSHIELD_INGEST_TOKEN: token,
+      });
+      admin = await login(server, 'admin');
+      await registerSource(server, admin);
+      for (const role of ['operator', 'auditor']) {
+        const res = await send(
+          server,
+          'POST',
+          '/api/v1/auth/users',
+          { username: role, role, password: PASSWORD },
+          admin,
+        );
+        expect(res.status).toBe(201);
+      }
+    });
+    afterAll(() => server?.stop());
+
+    it('refuses anonymous and auditor ingestion', async () => {
+      const auditor = await login(server, 'auditor');
+      for (const ingest of [ingestEvents, ingestLogs]) {
+        expect((await ingest(server)).status).toBe(401);
+        expect((await ingest(server, { 'X-OpenShield-Ingest-Token': 'wrong' })).status).toBe(401);
+        expect((await ingest(server, auditor)).status).toBe(401);
+      }
+    });
+
+    it('accepts operator and admin sessions', async () => {
+      expect((await ingestEvents(server, admin)).status).toBe(201);
+      expect((await ingestLogs(server, await login(server, 'operator'))).status).toBe(202);
+    });
+
+    it('accepts a token only when it is configured', async () => {
+      const res = await ingestEvents(server, { 'X-OpenShield-Ingest-Token': TOKEN });
+      expect(res.status).toBe(token ? 201 : 401);
+    });
+
+    it('does not let a differently cased path skip login', async () => {
+      const list = await send(server, 'GET', '/api/v1/auth/USERS');
+      expect(list.status).toBe(401);
+      const create = await send(server, 'POST', '/api/v1/auth/Users', {
+        username: 'intruder',
+        role: 'admin',
+        password: PASSWORD,
+      });
+      expect(create.status).toBe(401);
+    });
+  });
+}
+
+describe('initial setup', () => {
+  const setup = (server: TestServer, username: string) =>
+    send(server, 'POST', '/api/v1/auth/setup', { username, password: PASSWORD });
+
+  it('is refused when the environment defines an admin', async () => {
+    const server = await startTestServer({ OPENSHIELD_ADMIN_PASSWORD: PASSWORD });
+    try {
+      const res = await setup(server, 'intruder');
+      expect(res.status).toBe(400);
+      expect(res.cookie).toBe('');
+      const users = await send(server, 'GET', '/api/v1/auth/users', undefined, await login(server, 'admin'));
+      expect(users.json.users).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('works once when login is required and no admin exists', async () => {
+    const server = await startTestServer({ OPENSHIELD_AUTH_REQUIRED: 'true' });
+    try {
+      expect((await send(server, 'GET', '/api/v1/state')).status).toBe(401);
+      expect((await setup(server, 'owner')).status).toBe(201);
+      const second = await setup(server, 'intruder');
+      expect(second.status).toBe(400);
+      expect(second.cookie).toBe('');
+    } finally {
+      await server.stop();
+    }
+  });
+});

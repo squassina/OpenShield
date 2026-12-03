@@ -37,6 +37,13 @@ services:
       PORT: 3000
       OPENSHIELD_DB_PATH: /app/.openshield-data/openshield.sqlite3
       OPENSHIELD_NODE_URL: ${OPENSHIELD_NODE_URL:-http://openshield-node:8000}
+      # Login, sessão e ingestão
+      OPENSHIELD_AUTH_REQUIRED: ${OPENSHIELD_AUTH_REQUIRED:-}
+      OPENSHIELD_ADMIN_USERNAME: ${OPENSHIELD_ADMIN_USERNAME:-}
+      OPENSHIELD_ADMIN_PASSWORD: ${OPENSHIELD_ADMIN_PASSWORD:-}
+      OPENSHIELD_SESSION_SECRET: ${OPENSHIELD_SESSION_SECRET:-}
+      OPENSHIELD_INGEST_TOKEN: ${OPENSHIELD_INGEST_TOKEN:-}
+      APP_URL: ${APP_URL:-}
       # Opcionais (a maior parte das URLs e credenciais pode ser configurada direto pela UI em Configurações)
       OPENSHIELD_OPENWRT_URL: ${OPENSHIELD_OPENWRT_URL:-}
       OPENSHIELD_OPENWRT_USERNAME: ${OPENSHIELD_OPENWRT_USERNAME:-}
