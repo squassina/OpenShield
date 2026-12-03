@@ -7,9 +7,11 @@ services:
     container_name: openshield-node
     restart: unless-stopped
     ports:
-      - "${OPENSHIELD_NODE_PORT:-8000}:8000"
+      - "${OPENSHIELD_NODE_BIND:-127.0.0.1}:${OPENSHIELD_NODE_PORT:-8000}:8000"
     environment:
       OPENSHIELD_NODE_DB_PATH: /data/openshield-node.sqlite3
+      # Sem este token, o Node recusa todo acesso a dados
+      OPENSHIELD_INGEST_TOKEN: ${OPENSHIELD_INGEST_TOKEN:-}
     volumes:
       - openshield_node_data:/data
     networks:
@@ -46,6 +48,7 @@ services:
       APP_URL: ${APP_URL:-}
       # Endereços que nunca podem ser bloqueados. Inclua o IP do host Docker na LAN
       OPENSHIELD_PROTECTED_IPS: ${OPENSHIELD_PROTECTED_IPS:-}
+      # Cada credencial abaixo só é enviada ao serviço com o mesmo protocolo, host e porta da sua _URL
       # Opcionais (a maior parte das URLs e credenciais pode ser configurada direto pela UI em Configurações)
       OPENSHIELD_OPENWRT_URL: ${OPENSHIELD_OPENWRT_URL:-}
       OPENSHIELD_OPENWRT_USERNAME: ${OPENSHIELD_OPENWRT_USERNAME:-}
@@ -55,6 +58,11 @@ services:
       OPENSHIELD_ADGUARD_URL: ${OPENSHIELD_ADGUARD_URL:-}
       OPENSHIELD_ADGUARD_USERNAME: ${OPENSHIELD_ADGUARD_USERNAME:-}
       OPENSHIELD_ADGUARD_PASSWORD: ${OPENSHIELD_ADGUARD_PASSWORD:-}
+      OPENSHIELD_OPNSENSE_URL: ${OPENSHIELD_OPNSENSE_URL:-}
+      OPENSHIELD_OPNSENSE_KEY: ${OPENSHIELD_OPNSENSE_KEY:-}
+      OPENSHIELD_OPNSENSE_SECRET: ${OPENSHIELD_OPNSENSE_SECRET:-}
+      OPENSHIELD_CROWDSEC_URL: ${OPENSHIELD_CROWDSEC_URL:-}
+      OPENSHIELD_CROWDSEC_API_KEY: ${OPENSHIELD_CROWDSEC_API_KEY:-}
       OPENSHIELD_OLLAMA_URL: ${OPENSHIELD_OLLAMA_URL:-http://host.docker.internal:11434}
       OPENSHIELD_OLLAMA_MODEL: ${OPENSHIELD_OLLAMA_MODEL:-llama3.1:8b}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}

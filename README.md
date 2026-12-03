@@ -53,7 +53,7 @@ Você precisa apenas de **Docker** e **Docker Compose** instalados no host. Um �
 
    ```text
    Frontend (UI):         http://localhost:3000
-   Node FastAPI (Docs):   http://localhost:8000/docs
+   Node FastAPI (Docs):   http://localhost:8000/docs   (somente no próprio host)
    ```
 
 3. Comandos úteis de operação:
@@ -73,6 +73,19 @@ Você precisa apenas de **Docker** e **Docker Compose** instalados no host. Um �
 > - Na rede interna do Compose (`openshield-net`), o frontend/BFF já vem pré-apontado para `OPENSHIELD_NODE_URL=http://openshield-node:8000`. Ao cadastrar o serviço OpenWrt/Node na UI, você também pode apontar para `http://openshield-node:8000/api/v1` se quiser coletar diretamente do contêiner FastAPI.
 > - Para conectar o OpenShield a serviços rodando no **próprio host Linux** (ex.: Ollama na porta `11434`), utilize `http://host.docker.internal:11434` (já mapeado via `host-gateway` no `docker-compose.yml`).
 > - Para acessar equipamentos da sua rede física (ex.: `http://192.168.1.1/ubus`, Pi-hole, AdGuard), os IPs da LAN funcionam normalmente. Caso utilize descoberta mDNS (`.local`, como `homeassistant.local`), use `network_mode: host` conforme indicado nos comentários do `docker-compose.yml`.
+
+#### Acesso ao Node
+
+- O Node exige `OPENSHIELD_INGEST_TOKEN` em todas as rotas `/api/v1`, no cabeçalho `X-OpenShield-Ingest-Token` ou `Authorization: Bearer`. Sem token configurado, ele responde `503`. Com token ausente ou errado, `401`. As rotas de saúde continuam abertas.
+- O Compose passa o mesmo token aos dois serviços. O OpenShield o envia apenas ao endereço definido em `OPENSHIELD_NODE_URL`.
+- Por padrão, a porta `8000` só aceita conexões do próprio host. Para receber dados da LAN, defina o token e `OPENSHIELD_NODE_BIND` com o IP do host na LAN:
+
+  ```bash
+  OPENSHIELD_INGEST_TOKEN=<token longo e aleatório>
+  OPENSHIELD_NODE_BIND=192.168.1.10
+  ```
+
+  O tráfego do Node é HTTP, sem criptografia. Use apenas em uma LAN confiável.
 
 #### Alternativa com `docker build` / `docker run` avulso (somente Frontend/BFF)
 
@@ -148,6 +161,12 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 | `OPENSHIELD_ADGUARD_URL` | Fallback de URL do AdGuard Home | Opcional |
 | `OPENSHIELD_ADGUARD_USERNAME` | Fallback de usuário AdGuard Home | Opcional |
 | `OPENSHIELD_ADGUARD_PASSWORD` | Fallback de senha AdGuard Home | Opcional |
+| `OPENSHIELD_OPNSENSE_URL` | URL do OPNsense que pode receber a chave abaixo | Opcional |
+| `OPENSHIELD_OPNSENSE_KEY`, `OPENSHIELD_OPNSENSE_SECRET` | Fallback de chave e segredo da API do OPNsense | Opcional |
+| `OPENSHIELD_CROWDSEC_URL` | URL do CrowdSec que pode receber a chave abaixo | Opcional |
+| `OPENSHIELD_CROWDSEC_API_KEY` | Fallback de chave do CrowdSec | Opcional |
+| `OPENSHIELD_NODE_URL` | Endereço do Node, único que recebe o token de ingestão | `http://openshield-node:8000` no Compose |
+| `OPENSHIELD_NODE_BIND` | Endereço do host que publica a porta do Node (somente Compose) | `127.0.0.1` |
 | `OPENSHIELD_OLLAMA_URL` | Endpoint do Ollama local | `http://127.0.0.1:11434` |
 | `OPENSHIELD_OLLAMA_MODEL` | Modelo padrão no Ollama | `llama3.1:8b` |
 | `GEMINI_API_KEY` | Chave para segunda opinião opcional em nuvem | Usada só com *opt-in* manual e payload sanitizado |
@@ -156,8 +175,13 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 
 > **Notas da versão**: a aplicação, a expiração com o serviço fora do ar e a remoção de bloqueios foram verificadas com OpenWrt 25.12.6 em uma máquina virtual (com e sem persistência UCI) e com AdGuard Home v1.0.1 e Pi-hole FTL v6.9 em contêineres. No AdGuard Home, uma mudança levou até 2 segundos para valer nas respostas DNS. **Não foram verificados**: OPNsense real, roteadores físicos e o descarte de tráfego real pelas regras. Teste primeiro em um equipamento que não esteja em produção.
 
+> **Atualização das credenciais e do Node**:
+> - Uma credencial do `.env` só é enviada ao serviço com o mesmo protocolo, host e porta da `_URL` correspondente. Se você definia apenas a senha, defina também a `_URL`, ou salve a senha na UI.
+> - O Node recusa dados sem `OPENSHIELD_INGEST_TOKEN`, e sua porta deixa de ser acessível pela LAN. Quem envia logs da LAN precisa do token e de `OPENSHIELD_NODE_BIND`. Veja [Acesso ao Node](#acesso-ao-node).
+
 ### Segurança de Credenciais e Backup
 
+- Uma credencial salva pertence ao destino. Se o protocolo, o host ou a porta de um serviço ou webhook mudar, ou o servidor SMTP (host, porta ou modo de segurança), ela é **apagada**, a menos que uma nova senha venha na mesma alteração. Isso também vale ao restaurar um backup. Trocar o chat do Telegram mantém o token.
 - Senhas, API Keys e tokens gravados na UI ficam na tabela protegida do SQLite local (**cofre write-only**) e **nunca são devolvidos para o navegador** nem incluídos em exportações.
 - O recurso **Exportar Backup JSON** gera um arquivo **sanitizado** (estrutura de sites, dispositivos, integrações, políticas e URLs, **sem credenciais**). Ao restaurar um backup em outro host, basta re-inserir as senhas necessárias nos serviços.
 
@@ -211,7 +235,7 @@ Você pode usar um usuário administrativo já existente ou criar um usuário de
 2. Conceda permissão apenas para:
    - `ubus`: `system -> ["board"]`, `network.interface -> ["dump"]`, `luci-rpc -> ["getHostHints"]`.
 
-> **Alternativa sem expor `/ubus`**: se você já roda um **OpenShield Node (FastAPI)** na LAN, informe a URL base da API dele (ex.: `http://192.168.1.10:8000/api/v1`). O adaptador detecta `/api/v1` na URL e consome `/api/v1/events` e `/api/v1/devices` diretamente do Node.
+> **Alternativa sem expor `/ubus`**: se você já roda um **OpenShield Node (FastAPI)** na LAN, informe a URL base da API dele (ex.: `http://192.168.1.10:8000/api/v1`). O adaptador detecta `/api/v1` na URL e consome `/api/v1/events` e `/api/v1/devices` diretamente do Node. Defina `OPENSHIELD_NODE_URL` com esse endereço e o mesmo `OPENSHIELD_INGEST_TOKEN` nos dois lados.
 
 ---
 

@@ -155,19 +155,19 @@ description: "Task list for security and containment safety hardening"
 
 ### Tests for User Story 5
 
-- [ ] T041 [P] [US5] Add failing tests in `tests/credentialSafety.test.ts` for changed protocol, host and port, webhook and SMTP changes, restore, a new secret in the same request, a Telegram chat change, and every environment credential in `contracts/configuration.md` (FR-013, FR-014, SC-005)
-- [ ] T042 [P] [US5] Add failing tests in `node-fastapi/tests/test_app.py` for every companion node result in `contracts/http-api.md`, on every `/api/v1` route, and update existing requests to send a test token (FR-018)
-- [ ] T043 [P] [US5] Add failing tests in `tests/deploymentSafety.test.ts` for local node binding, the shared token, and the OPNsense and CrowdSec credentials with their URL variables in the main service (FR-002, FR-014, FR-019)
+- [X] T041 [P] [US5] Add failing tests in `tests/credentialSafety.test.ts` for changed protocol, host and port, webhook and SMTP changes, restore, a new secret in the same request, a Telegram chat change, and every environment credential in `contracts/configuration.md` (FR-013, FR-014, SC-005)
+- [X] T042 [P] [US5] Add failing tests in `node-fastapi/tests/test_app.py` for every companion node result in `contracts/http-api.md`, on every `/api/v1` route, and update existing requests to send a test token (FR-018)
+- [X] T043 [P] [US5] Add failing tests in `tests/deploymentSafety.test.ts` for local node binding, the shared token, and the OPNsense and CrowdSec credentials with their URL variables in the main service (FR-002, FR-014, FR-019)
 - [X] T044 [US5] Add failing tests in `tests/deploymentSafety.test.ts` for no tracked files under `public/assets/aistudio/` or `.openshield-data/`, and for the ignore rule (FR-020)
 
 ### Implementation for User Story 5
 
-- [ ] T045 [US5] Create `server/credentials.ts` with destination comparison and the environment credential table from `contracts/configuration.md` (FR-013, FR-014)
-- [ ] T046 [US5] Use `server/credentials.ts` for every credential lookup in `server/openshieldStore.ts`, including the credential status shown to users, and remove direct environment credential fallback from `server/adapters/openwrtAdapter.ts`, `server/adapters/firewallAdapter.ts`, `server/adapters/dnsAdapters.ts` and `server/adapters/secondaryAdapters.ts` (FR-014)
-- [ ] T047 [US5] Apply the service credential rules in `data-model.md` to service updates, live tests, alert destination updates and restore in `server/openshieldStore.ts`, after the maintenance guard succeeds (FR-013)
-- [ ] T048 [P] [US5] Require the token on every `/api/v1` route with a constant-time comparison, and remove the database path from health replies in `node-fastapi/app.py` (FR-018)
-- [ ] T049 [US5] Send the ingest token to the companion node from `server/adapters/openwrtAdapter.ts` only when its URL matches `OPENSHIELD_NODE_URL` (FR-014, FR-018)
-- [ ] T050 [US5] After T045 and T046, add the OPNsense and CrowdSec credentials and URL variables, shared node token and `OPENSHIELD_NODE_BIND` to `docker-compose.yml` and `.env.example`. Document them, the upgrade steps and node access in `README.md` in the same change (FR-002, FR-014, FR-018, FR-019)
+- [X] T045 [US5] Create `server/credentials.ts` with destination comparison and the environment credential table from `contracts/configuration.md` (FR-013, FR-014)
+- [X] T046 [US5] Use `server/credentials.ts` for every credential lookup in `server/openshieldStore.ts`, including the credential status shown to users, and remove direct environment credential fallback from `server/adapters/openwrtAdapter.ts`, `server/adapters/firewallAdapter.ts`, `server/adapters/dnsAdapters.ts` and `server/adapters/secondaryAdapters.ts` (FR-014)
+- [X] T047 [US5] Apply the service credential rules in `data-model.md` to service updates, live tests, alert destination updates and restore in `server/openshieldStore.ts`, after the maintenance guard succeeds (FR-013)
+- [X] T048 [P] [US5] Require the token on every `/api/v1` route with a constant-time comparison, and remove the database path from health replies in `node-fastapi/app.py` (FR-018)
+- [X] T049 [US5] Send the ingest token to the companion node from `server/adapters/openwrtAdapter.ts` only when its URL matches `OPENSHIELD_NODE_URL` (FR-014, FR-018)
+- [X] T050 [US5] After T045 and T046, add the OPNsense and CrowdSec credentials and URL variables, shared node token and `OPENSHIELD_NODE_BIND` to `docker-compose.yml` and `.env.example`. Document them, the upgrade steps and node access in `README.md` in the same change (FR-002, FR-014, FR-018, FR-019)
 - [X] T051 [P] [US5] After T044, delete `public/assets/aistudio/`, untrack `.openshield-data/openshield.sqlite3-wal` without deleting the local file, and add `.openshield-data/` to `.gitignore`. Do not rewrite git history (FR-020)
 
 **Checkpoint**: All user stories work

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 DB_PATH = os.getenv("OPENSHIELD_NODE_DB_PATH", "/data/openshield-node.sqlite3")
@@ -109,6 +110,25 @@ app = FastAPI(
 )
 
 
+@app.middleware("http")
+async def require_ingest_token(request: Request, call_next):
+    # A middleware also covers routes added later, and refuses before the body is read.
+    if request.scope["path"].startswith("/api/v1"):
+        expected = os.getenv("OPENSHIELD_INGEST_TOKEN", "").strip()
+        if not expected:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Defina OPENSHIELD_INGEST_TOKEN no Node para liberar o acesso aos dados."},
+            )
+        token = request.headers.get("x-openshield-ingest-token", "").strip()
+        authorization = request.headers.get("authorization", "")
+        if not token and authorization.startswith("Bearer "):
+            token = authorization[7:].strip()
+        if not secrets.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+            return JSONResponse(status_code=401, content={"detail": "Token de ingestão ausente ou inválido."})
+    return await call_next(request)
+
+
 @app.get("/", include_in_schema=False)
 def root(accept: str | None = Header(default=None)):
     if accept and "text/html" in accept:
@@ -140,7 +160,6 @@ def health() -> dict[str, str]:
         "status": "ready",
         "service": "openshield-node-fastapi",
         "schemaVersion": "openshield.event.v1",
-        "dbPath": DB_PATH,
     }
 
 
