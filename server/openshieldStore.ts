@@ -1314,9 +1314,10 @@ export class OpenShieldStore {
       this.setServiceUrl(adapter, url);
       if (mode === 'mock') adapter.mode = 'mock';
     };
-    if (!isSameDestination(adapter.liveEndpointUrl, url) || (adapter.mode === 'live' && mode === 'mock')) {
-      await this.runMaintenance(id, applyUrl);
-    } else {
+    const moved = !isSameDestination(adapter.liveEndpointUrl, url);
+    if (moved || (adapter.mode === 'live' && mode === 'mock')) {
+      await this.runMaintenance(id, mode === 'mock' ? applyUrl : () => undefined);
+    } else if (mode === 'mock') {
       applyUrl();
     }
 
@@ -1340,6 +1341,17 @@ export class OpenShieldStore {
     try {
       const res = await boundedFetchJson(url, { timeoutMs: adapter.timeoutMs || 5000 });
       const latencyMs = Math.max(1, Date.now() - startedAt);
+      if (!res.ok) {
+        if (moved) {
+          adapter.status = 'unavailable';
+          adapter.lastLatencyMs = undefined;
+          adapter.lastLiveCheckMessage = `Endpoint respondeu HTTP ${res.status}; credencial e endpoint anteriores foram mantidos.`;
+        } else {
+          applyUrl();
+        }
+      } else {
+        applyUrl();
+      }
       adapter.mode = 'live';
       adapter.status = res.ok ? 'connected' : 'unavailable';
       adapter.lastHeartbeatAt = new Date().toISOString();
