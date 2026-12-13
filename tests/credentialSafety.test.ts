@@ -124,6 +124,18 @@ describe('a saved service credential', () => {
     expect(received('http://other.test', SECRET)).toBe(false);
   });
 
+  it('keeps the saved credential when a live test on a moved destination fails', async () => {
+    const store = start();
+    onRequest = async () => {
+      throw new Error('network unavailable');
+    };
+
+    await store.testAndSwitchIntegrationMode('svc', 'live', 'http://other.test');
+
+    expect(saved()).toMatchObject({ username: 'saved-user', secret: SECRET });
+    expect(store.getState().integrations[0].liveEndpointUrl).toBe(OLD);
+  });
+
   it('is deleted when a restored backup has no such service, or lists it twice', async () => {
     const store = start();
     const backup = store.exportSanitizedBackup();
