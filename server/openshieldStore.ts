@@ -115,6 +115,12 @@ function minutesAgoIso(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
 }
 
+/** The hex digits of a MAC address, or '' if it is unknown. */
+function macKey(mac: string | undefined): string {
+  const digits = (mac ?? '').replace(/[:.\s-]/g, '').toUpperCase();
+  return /^[0-9A-F]{12}$/.test(digits) && !/^0+$/.test(digits) ? digits : '';
+}
+
 export class OpenShieldStore {
   private persistence: SqlitePersistence;
   private state: WorkspaceState;
@@ -1398,6 +1404,17 @@ export class OpenShieldStore {
     }
   }
 
+  private moveDeviceToSite(device: NetworkDevice, siteId: string): void {
+    device.siteId = siteId;
+    // A block at the old site does not contain the device at the new one.
+    if (device.status === 'isolated') device.status = 'attention';
+    for (const incident of this.state.incidents) {
+      const isOpen = incident.status === 'open' || incident.status === 'investigating';
+      // An incident with srcIp is about an external source, which stays where it was seen.
+      if (isOpen && incident.deviceId === device.id && !incident.srcIp) incident.siteId = siteId;
+    }
+  }
+
   private upsertDiscoveredDevices(hints: DiscoveredDeviceHint[], siteId: string): number {
     let addedOrUpdated = 0;
     const nowIso = new Date().toISOString();
@@ -1409,23 +1426,24 @@ export class OpenShieldStore {
           ? hintMacUp
           : undefined;
 
-      const existing = this.state.devices.find(
-        (d) =>
-          (hint.id && d.id === hint.id) ||
-          (validHintMac && d.mac.toUpperCase() === validHintMac) ||
-          // Sites can use the same private addresses.
-          (d.siteId === siteId && d.ip === hint.ip),
-      );
+      const hintMac = macKey(validHintMac);
+      const { devices } = this.state;
+      // An address can be reused by another device, and by another site. A known MAC tells them apart.
+      const existing =
+        devices.find((d) => hint.id && d.id === hint.id) ??
+        devices.find((d) => hintMac && macKey(d.mac) === hintMac) ??
+        devices.find(
+          (d) => d.siteId === siteId && d.ip === hint.ip && (!hintMac || !macKey(d.mac) || macKey(d.mac) === hintMac),
+        );
 
       if (existing) {
         existing.lastSeenAt = nowIso;
         if (validHintMac && (!existing.mac || existing.mac === 'Não informado')) {
           existing.mac = validHintMac;
         }
-        if (hint.ip && validHintMac && existing.mac.toUpperCase() === validHintMac) {
+        if (hint.ip && hintMac && macKey(existing.mac) === hintMac) {
           existing.ip = hint.ip;
-          // The device can have moved from another site.
-          existing.siteId = siteId;
+          if (existing.siteId !== siteId) this.moveDeviceToSite(existing, siteId);
         }
         if (
           hint.hostname &&
@@ -1471,6 +1489,11 @@ export class OpenShieldStore {
           deviceType: hint.deviceType,
         });
         addedOrUpdated += 1;
+      }
+      // Lookups by address use the first match, so the current holder goes before a device that had it earlier.
+      const holder = hintMac ? this.state.devices.find((d) => d.siteId === siteId && macKey(d.mac) === hintMac) : undefined;
+      if (holder && this.state.devices.find((d) => d.siteId === siteId && d.ip === holder.ip) !== holder) {
+        this.state.devices = [holder, ...this.state.devices.filter((d) => d !== holder)];
       }
     }
     return addedOrUpdated;

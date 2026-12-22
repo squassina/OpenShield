@@ -307,3 +307,46 @@ it('refuses to remove a site that still has integrations', async () => {
   await store.removeIntegration('gw-2');
   expect(store.removeSite(site.id).context.sites).not.toContainEqual(site);
 });
+
+const discover = (store: OpenShieldStore, siteId: string, hostname: string, ip: string, mac?: string) =>
+  store['upsertDiscoveredDevices']([{ hostname, ip, mac, segment: hostname, deviceType: 'iot' }], siteId);
+const LAPTOP = 'AA:BB:CC:00:00:09';
+const PHONE = 'AA:BB:CC:00:00:07';
+
+it('moves the open incidents of a device with it to another site', async () => {
+  const { store, at } = createTwoSites();
+  discover(store, 'site-home', 'laptop', '192.168.1.20', LAPTOP);
+  const own = at('gw', 'ids.alert', '192.168.1.20');
+  const attack = at('gw', 'router.access_attempt', '203.0.113.9', own.deviceId);
+  store['state'].devices[0].status = 'isolated';
+
+  discover(store, 'site-b', 'laptop', '10.0.0.20', LAPTOP);
+  const siteOf = (id: string) => store.getState().incidents.find((i) => i.id === id)?.siteId;
+  expect([siteOf(own.id), siteOf(attack.id)]).toEqual(['site-b', 'site-home']);
+  expect(store.getState().devices).toMatchObject([{ siteId: 'site-b', ip: '10.0.0.20', status: 'attention' }]);
+  expect(at('gw-b', 'ids.alert', '10.0.0.20').id).toBe(own.id);
+  const { execution } = await store.proposePolicyAction({ incidentId: own.id, policyId: 'pol-iot-quarantine' });
+  expect(execution.targetIp).toBe('10.0.0.20');
+});
+
+it.each(['known', 'new'])('separates a %s device that takes the address of another one', (kind) => {
+  const { store, at } = createTwoSites();
+  discover(store, 'site-home', 'phone', '192.168.1.20', PHONE);
+  if (kind === 'known') discover(store, 'site-home', 'laptop', '192.168.1.30', LAPTOP);
+  discover(store, 'site-home', 'laptop', '192.168.1.20', LAPTOP);
+
+  const devices = () => store.getState().devices;
+  expect(devices()).toHaveLength(2);
+  const laptop = devices().find((d) => d.mac === LAPTOP)!;
+  expect(laptop).toMatchObject({ hostname: 'laptop', ip: '192.168.1.20', segment: 'laptop' });
+  expect(devices().find((d) => d.mac === PHONE)).toMatchObject({ hostname: 'phone', segment: 'phone' });
+  expect(at('gw', 'ids.alert', '192.168.1.20').deviceId).toBe(laptop.id);
+});
+
+it.each(['aa-bb-cc-00-00-09', 'aabb.cc00.0009', 'Não informado', '?'])('keeps one record for a device added by hand (MAC %s)', (mac) => {
+  const { store } = createTwoSites();
+  store.addDevice({ hostname: 'laptop', ip: '192.168.1.20', mac, segment: 'lan', siteId: 'site-home', deviceType: 'iot' });
+  discover(store, 'site-home', 'laptop', '192.168.1.20', LAPTOP);
+  discover(store, 'site-home', 'laptop', '192.168.1.20');
+  expect(store.getState().devices).toHaveLength(1);
+});
