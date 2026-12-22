@@ -101,6 +101,8 @@ export interface DnsInsight {
   deviceId: string;
   deviceHostname: string;
   deviceIp?: string;
+  /** Absent for entries added by hand or saved by older versions. */
+  siteId?: string;
   queriesCount: number;
   blockedCount: number;
   listStatus: 'monitored' | 'blocked' | 'allowed';
