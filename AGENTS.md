@@ -3,7 +3,7 @@
 ## Commands
 
 - `npm run dev` — Express server (`server.ts`) + Vite frontend.
-- `npm run check` — lint (`tsc --noEmit`) + `vitest` + `vite build`. Required green before any PR.
+- `npm run check` — lint (`tsc --noEmit`) + `vitest` + `vite build`.
 - `npm run lint` — typecheck (tsc). No ESLint; do not add unpinned config without asking.
 - `npm test` — Vitest suite (`tests/`). Python companion: `python3 -m unittest discover -s node-fastapi/tests -v`.
 - `npm run check:openwrt` — live OpenWrt check in QEMU (needs `qemu-system-x86_64`).
