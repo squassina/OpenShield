@@ -13,7 +13,7 @@ export function correlateEventIntoIncidents(
   event: OpenShieldEventV1,
   incidents: Incident[],
   devices: NetworkDevice[],
-  activeSiteId: string,
+  sourceSiteId: string,
   aiSensitivity?: AiSensitivityConfig,
 ): { updatedIncident: Incident | null; created: boolean } {
   const allowLowSeverity =
@@ -53,7 +53,8 @@ export function correlateEventIntoIncidents(
   const localIp = sourceIp || clientIp || iocIp;
   const matchedDevice =
     devices.find((d) => d.id === event.deviceId) ??
-    (localIp ? devices.find((d) => canonicalIp(d.ip) === localIp) : undefined);
+    // Sites can use the same private addresses.
+    (localIp ? devices.find((d) => d.siteId === sourceSiteId && canonicalIp(d.ip) === localIp) : undefined);
   // An unknown client that contacted a threat is not the threat.
   const rawSrcIp = matchedDevice ? localIp : sourceIp || iocIp || clientIp;
 
@@ -65,10 +66,13 @@ export function correlateEventIntoIncidents(
       : undefined;
   const deviceId = matchedDevice?.id ?? (srcIp ? `src-${srcIp}` : (event.deviceId ?? 'dev-lan-unknown'));
   const deviceHostname = matchedDevice?.hostname ?? srcIp ?? 'dispositivo-lan';
+  // A block goes to the gateways of this site. An external source is blocked where it was seen.
+  const siteId = srcIp ? sourceSiteId : (matchedDevice?.siteId ?? sourceSiteId);
 
   const existing = incidents.find(
     (inc) =>
       (inc.status === 'open' || inc.status === 'investigating') &&
+      inc.siteId === siteId &&
       (srcIp
         ? inc.srcIp === srcIp || inc.deviceId === `src-${srcIp}`
         : (inc.deviceId === deviceId && !inc.srcIp) ||
@@ -120,7 +124,7 @@ export function correlateEventIntoIncidents(
     deviceId,
     deviceHostname,
     srcIp,
-    siteId: matchedDevice?.siteId ?? activeSiteId,
+    siteId,
     dataSource: event.dataSource ?? 'mock',
     eventIds: [event.eventId],
     timeline: [
@@ -162,7 +166,7 @@ export function correlateEventIntoIncidents(
           riskFactors: [],
           deviceId,
           deviceHostname,
-          siteId: activeSiteId,
+          siteId,
           eventIds: [event.eventId],
           timeline: [],
           recommendedPolicyId: 'pol-iot-quarantine',

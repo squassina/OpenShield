@@ -202,3 +202,59 @@ it.each([true, false])('links the alert of a device to its own incident (own inc
   expect(link('192.168.1.50')).toContain(ownId);
   expect(link('203.0.113.9')).toContain(attackId);
 });
+
+function createTwoSites() {
+  const { store } = createStore();
+  store.registerManualIntegration({
+    id: 'gw-b', name: 'Gateway B', kind: 'openwrt-rpcd', domain: 'gateway', mode: 'mock', liveEndpointUrl: '', siteId: 'site-b',
+  });
+  const at = (sourceIntegrationId: string, eventType: OpenShieldEventV1['eventType'], srcIp: string, deviceId?: string) => {
+    const { correlatedIncidentId } = store.ingestEvent({
+      sourceIntegrationId, eventType, severity: 'high', summary: 'x', payload: { srcIp }, deviceId,
+    });
+    return store.getState().incidents.find((i) => i.id === correlatedIncidentId)!;
+  };
+  return { store, at };
+}
+
+it.each(['router.access_attempt', 'threat.ioc', 'ids.alert'] as const)('gives an incident the site of its source (%s)', (type) => {
+  const { at } = createTwoSites();
+  const b = at('gw-b', type, '203.0.113.9');
+  const a = at('gw', type, '203.0.113.9');
+  expect([a.siteId, b.siteId]).toEqual(['site-home', 'site-b']);
+  expect(a.id).not.toBe(b.id);
+  expect(at('gw-b', type, '203.0.113.9').id).toBe(b.id);
+});
+
+it('does not assign an event to a device of another site with the same address', () => {
+  const { store, at } = createTwoSites();
+  store['upsertDiscoveredDevices'](
+    [{ id: 'cam', hostname: 'cam', ip: '192.168.1.50', segment: 'lan', deviceType: 'iot' }],
+    'site-home',
+  );
+  expect(at('gw', 'ids.alert', '192.168.1.50')).toMatchObject({ deviceId: 'cam', siteId: 'site-home' });
+  expect(at('gw-b', 'ids.alert', '192.168.1.50')).toMatchObject({ deviceId: 'src-192.168.1.50', siteId: 'site-b' });
+  // An explicit ID names the device, wherever the source is. An external attacker belongs to the source.
+  expect(at('gw-b', 'ids.alert', '192.168.1.50', 'cam')).toMatchObject({ deviceId: 'cam', siteId: 'site-home' });
+  expect(at('gw-b', 'router.access_attempt', '203.0.113.9', 'cam')).toMatchObject({ deviceId: 'cam', siteId: 'site-b' });
+});
+
+it('keeps router attempts, their blocks and their alerts in the site of the router', async () => {
+  const { store } = createTwoSites();
+  for (const sourceIntegrationId of ['gw', 'gw-b']) {
+    store.ingestRouterLogs({ sourceIntegrationId, entries: [{ srcIp: '203.0.113.9', service: 'ssh', attemptsCount: 9 }] });
+  }
+  store['state'].context.profile = 'business';
+  const state = store.getState();
+  const siteOf = (id?: string | null) => state.incidents.find((i) => i.id === id)?.siteId;
+  expect(state.routerAccessAttempts!.map((a) => a.siteId).sort()).toEqual(['site-b', 'site-home']);
+
+  state.events = [];
+  for (const attempt of state.routerAccessAttempts!) {
+    const [alert] = buildNetworkAnomalyAlerts({ ...state, routerAccessAttempts: [attempt] });
+    expect(siteOf(alert.linkedIncidentId)).toBe(attempt.siteId);
+    const { execution } = await store.blockRouterAccessAttempt(attempt.id);
+    expect(siteOf(execution.incidentId)).toBe(attempt.siteId);
+  }
+  expect(store.getState().incidents).toHaveLength(2);
+});

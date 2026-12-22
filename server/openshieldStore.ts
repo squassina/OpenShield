@@ -1649,6 +1649,7 @@ export class OpenShieldStore {
       const entryMs = Date.parse(entry.occurredAt) || Date.now();
       const existing = this.state.routerAccessAttempts.find(
         (a) =>
+          a.siteId === siteId &&
           a.srcIp === cleanIp &&
           a.service === entry.service &&
           Math.abs(entryMs - Date.parse(a.lastSeenAt)) <= 15 * 60 * 1000,
@@ -2613,7 +2614,7 @@ export class OpenShieldStore {
       event,
       this.state.incidents,
       this.state.devices,
-      this.state.context.activeSiteId,
+      source.siteId || this.state.context.activeSiteId,
       this.state.context.aiSensitivity,
     );
 
@@ -2874,12 +2875,13 @@ export class OpenShieldStore {
     const executionId = `act-${crypto.randomUUID().slice(0, 8)}`;
 
     const srcIp = canonicalIp(attempt.srcIp);
-    const device = this.state.devices.find((d) => canonicalIp(d.ip) === srcIp);
+    const device = this.state.devices.find((d) => d.siteId === attempt.siteId && canonicalIp(d.ip) === srcIp);
     let incident = attempt.linkedIncidentId
       ? this.state.incidents.find((i) => i.id === attempt.linkedIncidentId)
       : this.state.incidents.find(
           (i) =>
             (i.status === 'open' || i.status === 'investigating') &&
+            i.siteId === attempt.siteId &&
             (i.srcIp === srcIp ||
               i.deviceId === `src-${attempt.srcIp}` ||
               // The correlator identifies a known device by its ID, without srcIp.
@@ -3050,8 +3052,14 @@ export class OpenShieldStore {
     const hostname = input.deviceHostname?.trim() || 'manual-lan';
 
     this.assertManualDnsChange(normalized, listStatus);
+    // A new domain has no rule to remove.
+    const mayHaveRule = this.state.dnsInsights.some(
+      (d) => d.domain.trim().toLowerCase() === normalized && d.listStatus !== 'monitored',
+    );
     const syncNotes =
-      listStatus === 'monitored' ? [] : await this.pushDnsRuleToServers('dns.added', normalized, listStatus);
+      listStatus === 'monitored' && !mayHaveRule
+        ? []
+        : await this.pushDnsRuleToServers('dns.added', normalized, listStatus);
 
     const matchingEntries = this.state.dnsInsights.filter(
       (d) => d.domain.trim().toLowerCase() === normalized,
