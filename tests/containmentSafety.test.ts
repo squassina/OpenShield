@@ -877,4 +877,21 @@ describe('a manual DNS change', () => {
     await run(store, 'allowed');
     expect(server.adguardRules).toEqual([`@@||${DOMAIN}^`]);
   });
+
+  it.each(manual.flatMap(([name, run]) => [[name, 'first', run], [name, 'last', run]] as const))(
+    'records each server when one fails (%s, %s server offline)',
+    async (_name, position, run) => {
+      const server = addAdguard([]);
+      network.add('pihole', 'http://pihole.test').mode = 'offline';
+      const store = startWith(position === 'first' ? [PIHOLE, ADGUARD] : [ADGUARD, PIHOLE], []);
+      const before = store.getState();
+      await expect(run(store, 'allowed')).rejects.toThrow(/dns-b: falhou/);
+      expect(server.adguardRules).toEqual([`@@||${DOMAIN}^`]);
+      const after = store.getState();
+      expect(after.dnsInsights).toEqual(before.dnsInsights);
+      expect(after.auditLog).toHaveLength(before.auditLog.length + 1);
+      expect(after.auditLog[0]).toMatchObject({ outcome: 'denied', targetId: DOMAIN });
+      expect(after.auditLog[0].detail).toMatch(/dns-a: liberação confirmado\(a\)/);
+    },
+  );
 });

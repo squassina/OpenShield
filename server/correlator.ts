@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import type {
   AiSensitivityConfig,
   Incident,
@@ -38,12 +39,12 @@ export function correlateEventIntoIncidents(
     return { updatedIncident: null, created: false };
   }
 
-  const rawSrcIp =
-    typeof event.payload.srcIp === 'string'
-      ? canonicalIp(event.payload.srcIp)
-      : typeof event.payload.clientIp === 'string'
-        ? canonicalIp(event.payload.clientIp)
-        : '';
+  const { srcIp: payloadSrcIp, clientIp, externalIndicator, indicator } = event.payload;
+  const addressOf = (value: unknown) => (typeof value === 'string' ? canonicalIp(value) : '');
+  // An indicator can also be a domain or a hash.
+  const iocAddress =
+    event.eventType === 'threat.ioc' ? [externalIndicator, indicator].map(addressOf).find((ip) => isIP(ip)) : undefined;
+  const rawSrcIp = addressOf(payloadSrcIp) || addressOf(clientIp) || iocAddress || '';
 
   const matchedDevice =
     devices.find((d) => d.id === event.deviceId) ??

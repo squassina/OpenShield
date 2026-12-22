@@ -629,8 +629,14 @@ function openAdguardRules(name: string, baseUrl: string, domain: string, credent
       };
     },
     add: async (list = 'block') => writeAdguardRules(baseUrl, headers, [...(await readRules()), ruleOf(list)]),
-    remove: async (list = 'block') =>
-      writeAdguardRules(baseUrl, headers, (await readRules()).filter((rule) => rule !== ruleOf(list))),
+    remove: async (list = 'block') => {
+      const rules = await readRules();
+      const custom = list === 'allow' && rules.find((rule) => rule.startsWith(`${ruleOf('allow')}$`));
+      if (custom) {
+        throw new Error(`${name}: a regra "${custom}" tem opções próprias e foi mantida. Remova-a no AdGuard Home.`);
+      }
+      await writeAdguardRules(baseUrl, headers, rules.filter((rule) => rule !== ruleOf(list)));
+    },
   };
 }
 
@@ -772,8 +778,9 @@ export async function pushDnsRuleLive(
   const allowed = listStatus === 'allowed';
   return withDnsRules({ kind, name: adapterName, liveEndpointUrl: endpointUrl }, domain, credentials, async (rules) => {
     const current = await rules.read();
-    if (current.block !== 'absent' && current.block !== block) await rules.remove('block');
+    // First, because it refuses to remove a custom rule of the owner. Nothing has changed yet.
     if (current.allowed && !allowed) await rules.remove('allow');
+    if (current.block !== 'absent' && current.block !== block) await rules.remove('block');
     if (block === 'enabled' && current.block !== 'enabled') await rules.add('block');
     if (allowed && !current.allowed) await rules.add('allow');
 
