@@ -169,6 +169,16 @@ it('ignores a source that is not an address, but keeps ranges apart', () => {
   expect(srcIpOf('192.0.2.0/24')).toBe('192.0.2.0/24');
 });
 
+it.each(['router.access_attempt', 'threat.ioc'] as const)('ignores the port of a source address (%s)', async (type) => {
+  const { ingest, target } = createStore();
+  const first = ingest(type, { srcIp: '203.0.113.5:4022' }).correlatedIncidentId;
+  const second = ingest(type, { srcIp: '::ffff:198.51.100.8:4022' }).correlatedIncidentId;
+  expect(second).not.toBe(first);
+  expect(ingest(type, { srcIp: '203.0.113.5:9999' }).correlatedIncidentId).toBe(first);
+  expect(await target(first)).toBe('203.0.113.5');
+  expect(await target(second)).toBe('198.51.100.8');
+});
+
 it.each([true, false])('links the alert of a device to its own incident (own incident first: %s)', (ownFirst) => {
   const { store, ingest } = createStore();
   store['upsertDiscoveredDevices'](

@@ -41,7 +41,7 @@ export function correlateEventIntoIncidents(
 
   // A source can be an address or a CrowdSec range. Other values, such as a domain or a hash, are ignored.
   const addressOf = (value: unknown) => {
-    const address = typeof value === 'string' ? canonicalIp(value) : '';
+    const address = typeof value === 'string' ? canonicalIp(value).replace(/^(\d+(?:\.\d+){3}):\d+$/, '$1') : '';
     return isIP(address.split('/')[0]) ? address : '';
   };
   const { payload } = event;
