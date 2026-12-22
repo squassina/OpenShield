@@ -65,17 +65,13 @@ function findLinkedIncident(
     const byEvent = incidents.find((i) => i.eventIds.includes(eventId));
     if (byEvent) return byEvent;
   }
-  if (deviceId) {
-    const byDevice = incidents.find((i) => i.deviceId === deviceId);
-    if (byDevice) return byDevice;
-  }
-  if (sourceIp && sourceIp !== '—') {
-    const byIp = incidents.find(
-      (i) => i.srcIp === normalizeIp(sourceIp).toLowerCase() || i.deviceHostname === sourceIp,
-    );
-    if (byIp) return byIp;
-  }
-  return undefined;
+  const ip = normalizeIp(sourceIp).toLowerCase();
+  return (
+    incidents.find((i) => i.srcIp !== undefined && i.srcIp === ip) ??
+    // An incident with another srcIp is about that address, not about the device.
+    incidents.find((i) => deviceId !== undefined && i.deviceId === deviceId && !i.srcIp) ??
+    incidents.find((i) => ip !== '' && ip !== '—' && !i.srcIp && i.deviceHostname === sourceIp)
+  );
 }
 
 export function buildNetworkAnomalyAlerts(state: WorkspaceState): NetworkAnomalyAlert[] {
