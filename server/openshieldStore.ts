@@ -1407,7 +1407,8 @@ export class OpenShieldStore {
         (d) =>
           (hint.id && d.id === hint.id) ||
           (validHintMac && d.mac.toUpperCase() === validHintMac) ||
-          d.ip === hint.ip,
+          // Sites can use the same private addresses.
+          (d.siteId === siteId && d.ip === hint.ip),
       );
 
       if (existing) {
