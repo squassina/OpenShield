@@ -75,10 +75,7 @@ function findMatchedAdapter(
   if (byEndpoint) return byEndpoint;
 
   if (device.deviceType === 'router') {
-    return (
-      integrations.find((a) => a.domain === 'gateway' && a.siteId === device.siteId) ??
-      integrations.find((a) => a.domain === 'gateway')
-    );
+    return integrations.find((a) => a.domain === 'gateway');
   }
 
   return undefined;
@@ -94,9 +91,18 @@ export function deriveDeviceHealth(
   const hasNamedHost =
     hostLower.length > 0 && hostLower !== '(sem-nome)' && hostLower !== '(unnamed)';
 
+  // Sites can use the same private addresses and names.
+  const siteIntegrations = state.integrations.filter(
+    (i) => !i.siteId || !device.siteId || i.siteId === device.siteId,
+  );
+  const otherSiteSources = new Set(
+    state.integrations.filter((i) => !siteIntegrations.includes(i)).map((i) => i.id),
+  );
+
   const matchingEvents = state.events
     .filter((ev) => {
       if (ev.deviceId === device.id) return true;
+      if (otherSiteSources.has(ev.sourceIntegrationId)) return false;
       if (normIp && normalizeIp(ev.payload?.srcIp) === normIp) return true;
       if (normIp && normalizeIp(ev.payload?.clientIp) === normIp) return true;
       if (
@@ -109,7 +115,7 @@ export function deriveDeviceHealth(
     })
     .sort((a, b) => (Date.parse(b.occurredAt) || 0) - (Date.parse(a.occurredAt) || 0));
 
-  const matchedAdapter = findMatchedAdapter(device, state.integrations);
+  const matchedAdapter = findMatchedAdapter(device, siteIntegrations);
 
   let latencyMs: number | null = null;
   for (const ev of matchingEvents) {

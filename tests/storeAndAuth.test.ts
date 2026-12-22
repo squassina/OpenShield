@@ -208,4 +208,9 @@ it('discovers devices with the same address in different sites', () => {
     ['site-b', 'AA:BB:CC:00:00:02', '192.168.1.60', 'iot'],
     ['site-home', 'AA:BB:CC:00:00:01', '192.168.1.50', 'lan'],
   ]);
+
+  // A device that moved to another site belongs to that site.
+  discover('site-b', 'AA:BB:CC:00:00:01', '10.0.0.20', 'lan');
+  expect(devices()).toContainEqual(['site-b', 'AA:BB:CC:00:00:01', '10.0.0.20', 'lan']);
+  expect(devices()).toHaveLength(2);
 });

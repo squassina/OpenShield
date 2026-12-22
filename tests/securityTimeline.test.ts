@@ -231,4 +231,30 @@ describe('buildSecurityTimeline', () => {
     const item = buildSecurityTimeline(state, 'desc').find((i) => i.id === 'tl-exec-x');
     expect(item?.status).toBe(expected);
   });
+
+  it('names the device of the site that sent the event', () => {
+    const state = createBaseState();
+    state.context.profile = 'business';
+    const [camera] = state.devices;
+    const [gateway] = state.integrations;
+    state.devices = [
+      { ...camera, id: 'cam-a', hostname: 'cam-a', siteId: 'site-a' },
+      { ...camera, id: 'cam-b', hostname: 'cam-b', siteId: 'site-b' },
+    ];
+    state.integrations = [
+      { ...gateway, id: 'gw-a', siteId: 'site-a' },
+      { ...gateway, id: 'gw-b', siteId: 'site-b' },
+    ];
+    for (const [sourceIntegrationId, own, other] of [['gw-a', 'cam-a', 'cam-b'], ['gw-b', 'cam-b', 'cam-a']]) {
+      state.events = [
+        {
+          eventId: 'ev', schemaVersion: 'openshield.event.v1', occurredAt: '2026-11-15T11:58:00.000Z',
+          sourceIntegrationId, eventType: 'ids.alert', severity: 'high', summary: 'x', payload: { srcIp: camera.ip },
+        },
+      ];
+      const item = JSON.stringify(buildSecurityTimeline(state));
+      expect(item).toContain(own);
+      expect(item).not.toContain(other);
+    }
+  });
 });
