@@ -243,3 +243,17 @@ it('enables a disabled Pi-hole rule when the owner blocks the domain', async () 
   vi.unstubAllGlobals();
   expect(server.piholeRules.get('deny/ads.test')?.enabled).toBe(true);
 });
+
+it.each(['blocked', 'monitored'] as const)('changes nothing on AdGuard if a custom allow rule prevents "%s"', async (status) => {
+  const network = new FakeNetwork();
+  const server = network.add('adguard', 'http://dns.test');
+  const rules = ['||ads.test^', '@@||ads.test^', '@@||ads.test^$important'];
+  server.adguardRules = [...rules];
+  vi.stubGlobal('fetch', network.fetch);
+  await expect(
+    pushDnsRuleLive('adguard-home', 'DNS', 'http://dns.test', 'ads.test', status, { username: 'u', secret: 's' }),
+  ).rejects.toThrow('@@||ads.test^$important');
+  vi.unstubAllGlobals();
+  expect(server.adguardRules).toEqual(rules);
+  expect(server.writes).toEqual([]);
+});

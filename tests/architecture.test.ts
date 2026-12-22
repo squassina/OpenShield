@@ -13,7 +13,7 @@ const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclud
 
 const RAW_FETCH = /(?<![\w.])(?:globalThis\.)?fetch\(/g;
 const IP_AS_TEXT = /\b(\w+)\.includes\(\s*(?:\w+\.)*\w*(?:ip|Ip|IP)\s*\)/g;
-const EMPTY_CATCH = /\bcatch\s*(?:\([^)]*\)\s*)?\{(?:\s|\/\/[^\n]*)*\}|\.catch\(\(\w*\) => \{\s*\}\)/g;
+const EMPTY_CATCH = /\bcatch\s*(?:\([^)]*\)\s*)?\{(?:\s|\/\/[^\n]*)*\}|\.catch\(\(\w*\) => (?:\{\s*\}|undefined|null)\)/g;
 
 /** Each match as `file:line`, except the ones that `allowed` accepts. */
 function find(pattern: RegExp, source: string, file: string, allowed: (match: RegExpMatchArray) => boolean = () => false) {
@@ -29,7 +29,8 @@ const isAddressList = (match: RegExpMatchArray) => match[1] === 'addresses';
 
 // Existing empty catch blocks. Lower a number when you remove one. Never raise it.
 const EMPTY_CATCH_BASELINE: Record<string, number> = {
-  'server/adapters/dnsAdapters.ts': 4,
+  'server/adapters/dnsAdapters.ts': 6,
+  'server/adapters/firewallAdapter.ts': 2,
   'server/adapters/openwrtAdapter.ts': 2,
   'server/hostMetrics.ts': 3,
   'server/persistence.ts': 2,
@@ -56,7 +57,7 @@ describe('source rules', () => {
       expect(find(IP_AS_TEXT, good, 'x', isAddressList), good).toEqual([]);
     }
 
-    for (const bad of ['catch {\n  // Ignore\n}', 'catch (err) {}', 'p.catch(() => {})']) {
+    for (const bad of ['catch {\n  // Ignore\n}', 'catch (err) {}', 'p.catch(() => {})', 'p.catch(() => undefined)', 'p.catch((err) => null)']) {
       expect(find(EMPTY_CATCH, bad, 'x'), bad).toHaveLength(1);
     }
     expect(find(EMPTY_CATCH, 'catch (err) {\n  // Why\n  throw err;\n}', 'x')).toEqual([]);

@@ -99,3 +99,34 @@ it('does not use the latency of a service with a similar address', () => {
   expect(latency('192.168.1.12')).toBe(77);
   expect(latency('192.168.1.1')).not.toBe(77);
 });
+
+it('blocks a router attempt of a known device in its existing incident', async () => {
+  const { store, ingest } = createStore();
+  store['upsertDiscoveredDevices'](
+    [{ id: 'cam', hostname: 'cam', ip: '192.168.1.50', segment: 'lan', deviceType: 'iot' }],
+    'site-home',
+  );
+  // An attack from another address, reported by the same device, is a different incident.
+  const attack = ingest('router.access_attempt', { srcIp: '203.0.113.9' }, 'cam').correlatedIncidentId;
+  const own = ingest('router.access_attempt', { srcIp: '192.168.1.50' }).correlatedIncidentId;
+  store['state'].routerAccessAttempts = [{
+    id: 'rtr', sourceIntegrationId: 'gw', siteId: 'site-home', srcIp: '192.168.1.50', service: 'ssh', attemptsCount: 9,
+    firstSeenAt: new Date().toISOString(), lastSeenAt: new Date().toISOString(), severity: 'high',
+    status: 'observed', lastMessage: 'x', sampleLines: [],
+  }];
+  const { execution, state } = await store.blockRouterAccessAttempt('rtr');
+  expect(own).not.toBe(attack);
+  expect(execution).toMatchObject({ incidentId: own, targetIp: '192.168.1.50' });
+  expect(state.incidents).toHaveLength(2);
+});
+
+it.each(['indicator', 'externalIndicator'])('separates threats that only have an %s', async (field) => {
+  const { store, ingest, target } = createStore();
+  const first = ingest('threat.ioc', { [field]: '203.0.113.12' }).correlatedIncidentId;
+  const second = ingest('threat.ioc', { [field]: '198.51.100.7' }).correlatedIncidentId;
+  expect(second).not.toBe(first);
+  expect(await target(first)).toBe('203.0.113.12');
+  expect(await target(second)).toBe('198.51.100.7');
+  const domain = ingest('threat.ioc', { [field]: 'evil.test' }).correlatedIncidentId;
+  expect(store.getState().incidents.find((i) => i.id === domain)?.srcIp).toBeUndefined();
+});
