@@ -258,3 +258,52 @@ it('keeps router attempts, their blocks and their alerts in the site of the rout
   }
   expect(store.getState().incidents).toHaveLength(2);
 });
+
+it('updates only the devices of the site that sent the telemetry', () => {
+  const { store, at } = createTwoSites();
+  const add = (id: string, siteId: string) =>
+    store.addDevice({ id, hostname: 'cam', ip: '192.168.1.50', segment: 'lan', siteId, deviceType: 'iot' });
+  const device = (id: string) => store.getState().devices.find((d) => d.id === id)!;
+  const query = (domain: string) =>
+    store.ingestEvent({
+      sourceIntegrationId: 'gw-b', eventType: 'dns.query', severity: 'low', summary: 'x',
+      payload: { srcIp: '192.168.1.50', domain, action: 'blocked' },
+    });
+  const insight = (domain: string) => ({
+    id: domain, domain, category: 'Telemetria & Rastreador' as const, classification: 'tracker' as const, queriesCount: 40, blockedCount: 40,
+    lastQueriedAt: new Date().toISOString(), listStatus: 'monitored' as const,
+    deviceId: 'lan-client', deviceHostname: 'cam', deviceIp: '192.168.1.50',
+  });
+
+  add('cam-a', 'site-home');
+  const before = device('cam-a');
+  // Site B has no such device yet, so nothing may be credited to site A.
+  at('gw-b', 'ids.alert', '192.168.1.50');
+  query('early.test');
+  store['upsertDnsInsights']([insight('sync.test')], 'site-b', [{ ip: '192.168.1.50', hostname: 'cam', queries: 40, blocked: 40 }]);
+  expect(device('cam-a')).toEqual(before);
+
+  add('cam-b', 'site-b');
+  at('gw-b', 'ids.alert', '192.168.1.50');
+  store['upsertDnsInsights']([insight('sync.test')], 'site-b');
+  expect(device('cam-a')).toEqual(before);
+  expect(device('cam-b').riskScore).toBeGreaterThan(before.riskScore);
+  expect(device('cam-b').blockedQueries24h).toBeGreaterThanOrEqual(40);
+
+  // A later sync of site A must not add the entries of site B.
+  store['upsertDnsInsights']([{ ...insight('a.test'), queriesCount: 1, blockedCount: 0 }], 'site-home');
+  expect(device('cam-a')).toMatchObject({ dnsQueries24h: before.dnsQueries24h + 1, blockedQueries24h: before.blockedQueries24h });
+});
+
+it('refuses to remove a site that still has integrations', async () => {
+  const { store } = createStore();
+  store.addSite({ name: 'Casa 2', profile: 'residential' });
+  const site = store.getState().context.sites.find((s) => s.name === 'Casa 2')!;
+  store.registerManualIntegration({
+    id: 'gw-2', name: 'Gateway 2', kind: 'openwrt-rpcd', domain: 'gateway', mode: 'mock', liveEndpointUrl: '', siteId: site.id,
+  });
+  expect(() => store.removeSite(site.id)).toThrow(/Gateway 2/);
+  expect(store.getState().context.sites).toContainEqual(site);
+  await store.removeIntegration('gw-2');
+  expect(store.removeSite(site.id).context.sites).not.toContainEqual(site);
+});
