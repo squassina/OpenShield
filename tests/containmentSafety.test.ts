@@ -854,6 +854,20 @@ describe('maintenance with an outstanding block', () => {
   });
 });
 
+it.each(['site-home', 'site-b'])('sends a block only to the gateway of the site that saw the attacker (%s)', async (siteId) => {
+  const gateways = { 'site-home': newGateway(), 'site-b': network.add('openwrt', 'http://192.0.2.2') };
+  const siteB = { ...service('gw-b', 'openwrt-rpcd', 'http://192.0.2.2'), siteId: 'site-b' };
+  const store = startForNewBlock([OPENWRT, siteB]);
+  const { correlatedIncidentId } = store.ingestEvent({
+    sourceIntegrationId: siteId === 'site-b' ? 'gw-b' : 'gw-a',
+    eventType: 'threat.ioc', severity: 'high', summary: 'x', payload: { srcIp: '203.0.113.9' },
+  });
+  await store.proposePolicyAction({ incidentId: correlatedIncidentId!, policyId: 'pol-iot-quarantine', ttlSeconds: 60 });
+  for (const [site, gateway] of Object.entries(gateways)) {
+    expect((gateway.nftRules ?? []).some((rule) => rule.ip === '203.0.113.9'), site).toBe(site === siteId);
+  }
+});
+
 describe('a manual DNS change', () => {
   const manual: Array<[string, (store: OpenShieldStore, listStatus: 'blocked' | 'allowed') => Promise<unknown>]> = [
     ['add', (store, listStatus) => store.addDnsInsight({ domain: DOMAIN.toUpperCase(), listStatus })],
@@ -894,4 +908,25 @@ describe('a manual DNS change', () => {
       expect(after.auditLog[0].detail).toMatch(/dns-a: liberação confirmado\(a\)/);
     },
   );
+
+  it.each(['blocked', 'allowed'] as const)('removes the rule when a domain is added again as monitored (%s)', async (before) => {
+    const server = addAdguard([]);
+    const store = startWith([ADGUARD], []);
+    await store.addDnsInsight({ domain: DOMAIN, listStatus: before });
+    expect(server.adguardRules).toHaveLength(1);
+    await store.addDnsInsight({ domain: DOMAIN });
+    expect(server.adguardRules).toEqual([]);
+    expect(store.getState().dnsInsights[0].listStatus).toBe('monitored');
+  });
+
+  it('keeps the status when the server does not remove the rule, and leaves it alone for a new domain', async () => {
+    const server = addAdguard();
+    server.mode = 'offline';
+    const store = startWith([ADGUARD], []);
+    await expect(store.addDnsInsight({ domain: DOMAIN })).rejects.toThrow(/dns-a: falhou/);
+    expect(store.getState().dnsInsights[0].listStatus).toBe('blocked');
+    const calls = server.calls.length;
+    await store.addDnsInsight({ domain: 'new.test' });
+    expect(server.calls).toHaveLength(calls);
+  });
 });
