@@ -68,7 +68,7 @@ function findMatchedAdapter(
   const byEndpoint = integrations.find((adapter) => {
     const url = adapter.liveEndpointUrl?.toLowerCase() ?? '';
     if (!url) return false;
-    if (normIp && url.includes(normIp)) return true;
+    if (normIp && URL.canParse(url) && normalizeIp(new URL(url).hostname) === normIp) return true;
     if (hasNamedHost && url.includes(hostLower)) return true;
     return false;
   });

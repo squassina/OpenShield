@@ -5,11 +5,8 @@ import type {
   NetworkDevice,
   OpenShieldEventV1,
 } from '../src/types/openshield.ts';
+import { canonicalIp } from './adapters/firewallAdapter.ts';
 import { buildSanitizedContext } from './geminiSanitizer.ts';
-
-function normalizeIp(ip: string): string {
-  return ip.trim().replace(/^::ffff:/i, '');
-}
 
 export function correlateEventIntoIncidents(
   event: OpenShieldEventV1,
@@ -43,32 +40,32 @@ export function correlateEventIntoIncidents(
 
   const rawSrcIp =
     typeof event.payload.srcIp === 'string'
-      ? normalizeIp(event.payload.srcIp)
+      ? canonicalIp(event.payload.srcIp)
       : typeof event.payload.clientIp === 'string'
-        ? normalizeIp(event.payload.clientIp)
+        ? canonicalIp(event.payload.clientIp)
         : '';
 
   const matchedDevice =
     devices.find((d) => d.id === event.deviceId) ??
     (rawSrcIp
-      ? devices.find((d) => normalizeIp(d.ip) === rawSrcIp)
+      ? devices.find((d) => canonicalIp(d.ip) === rawSrcIp)
       : undefined);
 
   const isRouterAccess = event.eventType === 'router.access_attempt';
-  const deviceId =
-    matchedDevice?.id ??
-    event.deviceId ??
-    (isRouterAccess && rawSrcIp ? `src-${rawSrcIp}` : 'dev-lan-unknown');
-  const deviceHostname =
-    matchedDevice?.hostname ??
-    (isRouterAccess && rawSrcIp ? rawSrcIp : 'dispositivo-lan');
+  // A known device is identified by its ID. Any other source is identified by its exact address.
+  const srcIp =
+    rawSrcIp && (!matchedDevice || (isRouterAccess && canonicalIp(matchedDevice.ip) !== rawSrcIp))
+      ? rawSrcIp
+      : undefined;
+  const deviceId = matchedDevice?.id ?? (srcIp ? `src-${srcIp}` : (event.deviceId ?? 'dev-lan-unknown'));
+  const deviceHostname = matchedDevice?.hostname ?? srcIp ?? 'dispositivo-lan';
 
-  // Look for an existing open/investigating incident on the same device or attacker IP
   const existing = incidents.find(
     (inc) =>
       (inc.status === 'open' || inc.status === 'investigating') &&
-      (inc.deviceId === deviceId ||
-        (rawSrcIp && (inc.title.includes(rawSrcIp) || inc.riskFactors.some((r) => r.includes(rawSrcIp))))),
+      (srcIp
+        ? inc.srcIp === srcIp || inc.deviceId === `src-${srcIp}`
+        : inc.deviceId === deviceId && !inc.srcIp),
   );
 
   if (existing) {
@@ -114,6 +111,7 @@ export function correlateEventIntoIncidents(
     ],
     deviceId,
     deviceHostname,
+    srcIp,
     siteId: matchedDevice?.siteId ?? activeSiteId,
     dataSource: event.dataSource ?? 'mock',
     eventIds: [event.eventId],

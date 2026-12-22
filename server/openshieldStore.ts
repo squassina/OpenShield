@@ -21,7 +21,6 @@ import type {
   NotificationTriggerEvent,
   OpenShieldEventV1,
   OperatingContext,
-  OperatingProfile,
   PeriodicSyncConfig,
   PolicyRule,
   RouterAccessAttempt,
@@ -2879,7 +2878,7 @@ export class OpenShieldStore {
       : this.state.incidents.find(
           (i) =>
             (i.status === 'open' || i.status === 'investigating') &&
-            (i.title.includes(attempt.srcIp) || i.riskFactors.some((r) => r.includes(attempt.srcIp))),
+            (i.srcIp === canonicalIp(attempt.srcIp) || i.deviceId === `src-${attempt.srcIp}`),
         );
 
     if (!incident) {
@@ -2897,6 +2896,7 @@ export class OpenShieldStore {
         ],
         deviceId: `src-${attempt.srcIp}`,
         deviceHostname: attempt.srcIp,
+        srcIp: canonicalIp(attempt.srcIp),
         siteId: attempt.siteId,
         dataSource: 'live',
         eventIds: [],
@@ -3364,27 +3364,21 @@ export class OpenShieldStore {
 
   private resolveIncidentTargetIp(incident: Incident): { targetIp?: string; targetSegment?: string } {
     const dev = this.state.devices.find((d) => d.id === incident.deviceId);
-    const related = this.state.events.filter((e) => incident.eventIds.includes(e.eventId));
-    for (const ev of related) {
-      if (ev.eventType === 'router.access_attempt' && typeof ev.payload.srcIp === 'string' && ev.payload.srcIp.trim()) {
-        return { targetIp: normalizeIpAddress(ev.payload.srcIp), targetSegment: dev?.segment };
-      }
-    }
-    if (dev?.ip) {
-      return { targetIp: normalizeIpAddress(dev.ip), targetSegment: dev.segment };
-    }
-    for (const ev of related) {
-      const candidate =
-        (typeof ev.payload.srcIp === 'string' && ev.payload.srcIp) ||
-        (typeof ev.payload.externalIndicator === 'string' && ev.payload.externalIndicator) ||
-        (typeof ev.payload.indicator === 'string' && ev.payload.indicator) ||
-        (typeof ev.payload.clientIp === 'string' && ev.payload.clientIp) ||
-        '';
-      if (candidate.trim()) {
-        return { targetIp: normalizeIpAddress(candidate), targetSegment: dev?.segment };
-      }
-    }
-    return { targetIp: undefined, targetSegment: dev?.segment };
+    // Only the first event names the source of the incident. Later ones may come from other addresses.
+    const first = this.state.events.find((e) => e.eventId === incident.eventIds[0]);
+    const firstSource = [
+      first?.payload.srcIp,
+      first?.payload.externalIndicator,
+      first?.payload.indicator,
+      first?.payload.clientIp,
+    ].find((value): value is string => typeof value === 'string' && value.trim() !== '');
+    const target =
+      incident.srcIp ??
+      // Incidents saved by older versions have no srcIp.
+      (incident.deviceId.startsWith('src-') ? incident.deviceId.slice(4) : undefined) ??
+      (first?.eventType === 'router.access_attempt' ? firstSource : undefined) ??
+      (dev?.ip || firstSource);
+    return { targetIp: target ? normalizeIpAddress(target) : undefined, targetSegment: dev?.segment };
   }
 
   async proposePolicyAction(input: {

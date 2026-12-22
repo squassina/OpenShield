@@ -4,6 +4,7 @@ import type {
   NotificationDestination,
   NotificationTriggerEvent,
 } from '../src/types/openshield.ts';
+import { fetchWithoutRedirect } from './adapters/httpClient.ts';
 
 export interface AlertDispatchPayload {
   trigger: NotificationTriggerEvent;
@@ -122,7 +123,7 @@ async function deliverWebhook(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 6000);
   try {
-    const res = await fetch(url, {
+    const res = await fetchWithoutRedirect(url, {
       method: destination.webhookMethod === 'PUT' ? 'PUT' : 'POST',
       headers,
       body: JSON.stringify(bodyObj),
@@ -189,7 +190,7 @@ async function deliverTelegram(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 6000);
   try {
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+    const res = await fetchWithoutRedirect(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

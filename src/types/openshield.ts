@@ -138,6 +138,8 @@ export interface Incident {
   riskFactors: string[];
   deviceId: string;
   deviceHostname: string;
+  /** The source address, when it is not the address of the known device in `deviceId`. */
+  srcIp?: string;
   siteId: string;
   dataSource?: 'mock' | 'live';
   eventIds: string[];

@@ -71,10 +71,7 @@ function findLinkedIncident(
   }
   if (sourceIp && sourceIp !== '—') {
     const byIp = incidents.find(
-      (i) =>
-        i.deviceHostname.includes(sourceIp) ||
-        i.title.includes(sourceIp) ||
-        i.riskFactors.some((r) => r.includes(sourceIp)),
+      (i) => i.srcIp === normalizeIp(sourceIp).toLowerCase() || i.deviceHostname === sourceIp,
     );
     if (byIp) return byIp;
   }

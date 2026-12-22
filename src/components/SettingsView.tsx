@@ -454,23 +454,6 @@ interface EditDraft {
   secret: string;
 }
 
-function domainLabel(domain: IntegrationAdapter['domain']): string {
-  switch (domain) {
-    case 'gateway':
-      return 'Gateway / Firewall / VPN';
-    case 'dns':
-      return 'Privacidade DNS';
-    case 'ids':
-      return 'IDS / SIEM';
-    case 'analytics':
-      return 'Monitoramento & IoT';
-    case 'threat_intel':
-      return 'Threat Intel';
-    case 'ai_runtime':
-      return 'Runtime IA Local';
-  }
-}
-
 export function SettingsView({
   state,
   onAddService,
