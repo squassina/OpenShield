@@ -711,11 +711,18 @@ export class OpenShieldStore {
     });
   }
 
+  /** Sites can use the same private addresses, so a block is about a device of the incident's site. */
+  private isBlockTarget(exec: ActionExecution, device: NetworkDevice): boolean {
+    const incident = this.state.incidents.find((i) => i.id === exec.incidentId);
+    return (
+      canonicalIp(device.ip) === canonicalIp(exec.targetIp ?? '') && (!incident || device.siteId === incident.siteId)
+    );
+  }
+
   private releaseBlockedItems(exec: ActionExecution, reason: RemovalReason): void {
     if (isFirewallBlock(exec) && exec.targetIp && this.listOutstandingBlocks({ ip: exec.targetIp }).length === 0) {
-      const ip = canonicalIp(exec.targetIp);
       for (const dev of this.state.devices) {
-        if (dev.status === 'isolated' && canonicalIp(dev.ip) === ip) dev.status = 'attention';
+        if (dev.status === 'isolated' && this.isBlockTarget(exec, dev)) dev.status = 'attention';
       }
     }
     if (isDnsBlock(exec) && exec.targetDomain && exec.enforcementMode === 'live') {
@@ -887,8 +894,7 @@ export class OpenShieldStore {
         if (insight.domain.trim().toLowerCase() === domain) insight.listStatus = 'blocked';
       }
     } else {
-      const ip = canonicalIp(exec.targetIp ?? '');
-      const device = this.state.devices.find((d) => canonicalIp(d.ip) === ip);
+      const device = this.state.devices.find((d) => this.isBlockTarget(exec, d));
       if (device && device.deviceType !== 'router') device.status = 'isolated';
     }
     onConfirmed();
@@ -1474,6 +1480,7 @@ export class OpenShieldStore {
     deviceId?: string;
     ip?: string;
     hostname?: string;
+    siteId: string;
   }): NetworkDevice | undefined {
     const id = ref.deviceId?.trim();
     if (id && id !== 'lan-client' && id !== 'manual') {
@@ -1481,6 +1488,8 @@ export class OpenShieldStore {
       if (byId) return byId;
     }
 
+    // Sites can use the same private addresses and names.
+    const siteDevices = this.state.devices.filter((d) => d.siteId === ref.siteId);
     const rawHost = ref.hostname?.trim();
     const cleanedHostIp = rawHost ? normalizeIpAddress(rawHost) : '';
     const cleanedRefIp = ref.ip ? normalizeIpAddress(ref.ip) : '';
@@ -1488,7 +1497,7 @@ export class OpenShieldStore {
       cleanedRefIp ||
       (cleanedHostIp && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(cleanedHostIp) ? cleanedHostIp : '');
     if (ipCandidate) {
-      const byIp = this.state.devices.find((d) => normalizeIpAddress(d.ip) === ipCandidate);
+      const byIp = siteDevices.find((d) => normalizeIpAddress(d.ip) === ipCandidate);
       if (byIp) return byIp;
     }
 
@@ -1500,14 +1509,14 @@ export class OpenShieldStore {
       rawHost !== 'lan-client'
     ) {
       const hostLower = rawHost.toLowerCase();
-      const byExactHost = this.state.devices.find(
+      const byExactHost = siteDevices.find(
         (d) => d.hostname.toLowerCase() === hostLower,
       );
       if (byExactHost) return byExactHost;
 
       const baseHost = hostLower.split('.')[0];
       if (baseHost && baseHost.length >= 2) {
-        const byBaseHost = this.state.devices.find((d) => {
+        const byBaseHost = siteDevices.find((d) => {
           const dLower = d.hostname.toLowerCase();
           if (dLower === '(sem-nome)' || dLower === '(unnamed)') return false;
           return dLower.split('.')[0] === baseHost;
@@ -1521,12 +1530,13 @@ export class OpenShieldStore {
 
   private refreshDeviceFlowCounters(
     matchedIds: Set<string>,
+    siteId: string,
     clientStats?: ClientQueryStats[],
   ): void {
     const statsByDeviceId = new Map<string, { queries: number; blocked: number }>();
     if (clientStats) {
       for (const stat of clientStats) {
-        const dev = this.findDeviceForTelemetry({ ip: stat.ip, hostname: stat.hostname });
+        const dev = this.findDeviceForTelemetry({ ip: stat.ip, hostname: stat.hostname, siteId });
         if (!dev) continue;
         const prev = statsByDeviceId.get(dev.id) ?? { queries: 0, blocked: 0 };
         prev.queries += stat.queries;
@@ -1544,7 +1554,8 @@ export class OpenShieldStore {
       let sumBlocked = 0;
       let suspiciousHits = 0;
       for (const ins of this.state.dnsInsights) {
-        if (ins.deviceId === dev.id || (dev.ip && ins.deviceIp === dev.ip)) {
+        const sameSite = !ins.siteId || ins.siteId === dev.siteId;
+        if (ins.deviceId === dev.id || (sameSite && dev.ip && ins.deviceIp === dev.ip)) {
           sumQueries += ins.queriesCount;
           sumBlocked += ins.blockedCount;
           if (ins.classification === 'suspicious') suspiciousHits += 1;
@@ -1578,7 +1589,7 @@ export class OpenShieldStore {
     }
   }
 
-  private upsertDnsInsights(insights: DnsInsight[], clientStats?: ClientQueryStats[]): void {
+  private upsertDnsInsights(insights: DnsInsight[], siteId: string, clientStats?: ClientQueryStats[]): void {
     const matchedDeviceIds = new Set<string>();
 
     for (const rawInsight of insights) {
@@ -1586,6 +1597,7 @@ export class OpenShieldStore {
         deviceId: rawInsight.deviceId,
         ip: rawInsight.deviceIp,
         hostname: rawInsight.deviceHostname,
+        siteId,
       });
 
       const insight: DnsInsight = matched
@@ -1594,8 +1606,9 @@ export class OpenShieldStore {
             deviceId: matched.id,
             deviceHostname: matched.hostname,
             deviceIp: matched.ip,
+            siteId: matched.siteId,
           }
-        : rawInsight;
+        : { ...rawInsight, siteId };
 
       if (matched) {
         matchedDeviceIds.add(matched.id);
@@ -1607,7 +1620,7 @@ export class OpenShieldStore {
           : insight.deviceIp || insight.deviceHostname.toLowerCase();
 
       const existingIdx = this.state.dnsInsights.findIndex((d) => {
-        if (d.domain !== insight.domain) return false;
+        if (d.domain !== insight.domain || (d.siteId && d.siteId !== insight.siteId)) return false;
         const existingKey =
           d.deviceId && d.deviceId !== 'lan-client'
             ? d.deviceId
@@ -1620,6 +1633,7 @@ export class OpenShieldStore {
         cur.queriesCount = Math.max(cur.queriesCount, insight.queriesCount || 1);
         cur.blockedCount = Math.max(cur.blockedCount, insight.blockedCount || 0);
         cur.lastQueriedAt = insight.lastQueriedAt;
+        cur.siteId = insight.siteId;
         if (matched) {
           cur.deviceId = matched.id;
           cur.deviceHostname = matched.hostname;
@@ -1634,7 +1648,7 @@ export class OpenShieldStore {
       this.state.dnsInsights.length = 250;
     }
 
-    this.refreshDeviceFlowCounters(matchedDeviceIds, clientStats);
+    this.refreshDeviceFlowCounters(matchedDeviceIds, siteId, clientStats);
   }
 
   private upsertRouterAccessEntries(
@@ -1652,6 +1666,7 @@ export class OpenShieldStore {
       const entryMs = Date.parse(entry.occurredAt) || Date.now();
       const existing = this.state.routerAccessAttempts.find(
         (a) =>
+          a.siteId === siteId &&
           a.srcIp === cleanIp &&
           a.service === entry.service &&
           Math.abs(entryMs - Date.parse(a.lastSeenAt)) <= 15 * 60 * 1000,
@@ -1819,7 +1834,7 @@ export class OpenShieldStore {
             });
           }
         });
-        this.upsertDnsInsights(simInsights);
+        this.upsertDnsInsights(simInsights, adapter.siteId);
       }
 
       this.ingestEvent(simEvent, { skipNotify: true });
@@ -1964,7 +1979,7 @@ export class OpenShieldStore {
         const res = this.ingestEvent(ev, { skipNotify: true });
         if (res.status === 'accepted') ingested += 1;
       }
-      this.upsertDnsInsights(pihole.insights, pihole.clientStats);
+      this.upsertDnsInsights(pihole.insights, adapter.siteId, pihole.clientStats);
       message = pihole.summaryNote;
     } else if (adapter.kind === 'adguard-home') {
       const adguard = await syncAdguardLive(adapter.liveEndpointUrl, adapter.id, {
@@ -1975,7 +1990,7 @@ export class OpenShieldStore {
         const res = this.ingestEvent(ev, { skipNotify: true });
         if (res.status === 'accepted') ingested += 1;
       }
-      this.upsertDnsInsights(adguard.insights, adguard.clientStats);
+      this.upsertDnsInsights(adguard.insights, adapter.siteId, adguard.clientStats);
       message = adguard.summaryNote;
     } else if (adapter.kind === 'technitium-dns') {
       const tech = await syncTechnitiumLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
@@ -1985,7 +2000,7 @@ export class OpenShieldStore {
         const res = this.ingestEvent(ev, { skipNotify: true });
         if (res.status === 'accepted') ingested += 1;
       }
-      this.upsertDnsInsights(tech.insights, tech.clientStats);
+      this.upsertDnsInsights(tech.insights, adapter.siteId, tech.clientStats);
       message = tech.summaryNote;
     } else if (adapter.kind === 'crowdsec-lapi') {
       const cs = await syncCrowdSecLive(adapter.liveEndpointUrl, adapter.id, adapter.name, {
@@ -2612,16 +2627,18 @@ export class OpenShieldStore {
     }
     this.state.metrics.eventsIngestedTotal += 1;
 
+    const siteId = source.siteId || this.state.context.activeSiteId;
     const correlation = correlateEventIntoIncidents(
       event,
       this.state.incidents,
       this.state.devices,
-      this.state.context.activeSiteId,
+      siteId,
       this.state.context.aiSensitivity,
     );
 
     // Update per-device Flow telemetry & risk score from ingested events
     const matchedDevice = this.findDeviceForTelemetry({
+      siteId,
       deviceId: event.deviceId,
       ip:
         typeof event.payload?.srcIp === 'string'
@@ -2676,7 +2693,7 @@ export class OpenShieldStore {
               listStatus: isBlocked ? 'blocked' : 'monitored',
               lastQueriedAt: event.occurredAt,
             },
-          ]);
+          ], siteId);
         }
       }
 
@@ -2877,12 +2894,13 @@ export class OpenShieldStore {
     const executionId = `act-${crypto.randomUUID().slice(0, 8)}`;
 
     const srcIp = canonicalIp(attempt.srcIp);
-    const device = this.state.devices.find((d) => canonicalIp(d.ip) === srcIp);
+    const device = this.state.devices.find((d) => d.siteId === attempt.siteId && canonicalIp(d.ip) === srcIp);
     let incident = attempt.linkedIncidentId
       ? this.state.incidents.find((i) => i.id === attempt.linkedIncidentId)
       : this.state.incidents.find(
           (i) =>
             (i.status === 'open' || i.status === 'investigating') &&
+            i.siteId === attempt.siteId &&
             (i.srcIp === srcIp ||
               i.deviceId === `src-${attempt.srcIp}` ||
               // The correlator identifies a known device by its ID, without srcIp.
@@ -3053,8 +3071,14 @@ export class OpenShieldStore {
     const hostname = input.deviceHostname?.trim() || 'manual-lan';
 
     this.assertManualDnsChange(normalized, listStatus);
+    // A new domain has no rule to remove.
+    const mayHaveRule = this.state.dnsInsights.some(
+      (d) => d.domain.trim().toLowerCase() === normalized && d.listStatus !== 'monitored',
+    );
     const syncNotes =
-      listStatus === 'monitored' ? [] : await this.pushDnsRuleToServers('dns.added', normalized, listStatus);
+      listStatus === 'monitored' && !mayHaveRule
+        ? []
+        : await this.pushDnsRuleToServers('dns.added', normalized, listStatus);
 
     const matchingEntries = this.state.dnsInsights.filter(
       (d) => d.domain.trim().toLowerCase() === normalized,
@@ -3954,6 +3978,12 @@ export class OpenShieldStore {
     ).length;
     if (sameProfileCount <= 1) {
       throw new Error('Cada perfil precisa manter pelo menos um site configurado.');
+    }
+    const integrations = this.state.integrations.filter((i) => i.siteId === siteId);
+    if (integrations.length > 0) {
+      throw new Error(
+        `O site "${target.name}" ainda tem integrações: ${integrations.map((i) => i.name).join(', ')}. Mova ou remova cada uma antes de remover o site.`,
+      );
     }
     this.state.context.sites = this.state.context.sites.filter((s) => s.id !== siteId);
     this.addAudit({

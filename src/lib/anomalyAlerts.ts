@@ -57,6 +57,7 @@ function findLinkedIncident(
   explicitIncidentId?: string,
   deviceId?: string,
   sourceIp?: string,
+  siteId?: string,
 ): Incident | undefined {
   if (explicitIncidentId) {
     const exact = incidents.find((i) => i.id === explicitIncidentId);
@@ -67,11 +68,12 @@ function findLinkedIncident(
     if (byEvent) return byEvent;
   }
   const ip = normalizeIp(sourceIp).toLowerCase();
+  const inSite = incidents.filter((i) => !siteId || !i.siteId || i.siteId === siteId);
   return (
-    incidents.find((i) => i.srcIp !== undefined && i.srcIp === ip) ??
+    inSite.find((i) => i.srcIp !== undefined && i.srcIp === ip) ??
     // An incident with another srcIp is about that address, not about the device.
-    incidents.find((i) => deviceId !== undefined && i.deviceId === deviceId && !i.srcIp) ??
-    incidents.find((i) => ip !== '' && ip !== '—' && !i.srcIp && i.deviceHostname === sourceIp)
+    inSite.find((i) => deviceId !== undefined && i.deviceId === deviceId && !i.srcIp) ??
+    inSite.find((i) => ip !== '' && ip !== '—' && !i.srcIp && i.deviceHostname === sourceIp)
   );
 }
 
@@ -122,6 +124,7 @@ export function buildNetworkAnomalyAlerts(state: WorkspaceState): NetworkAnomaly
       attempt.linkedIncidentId,
       matchingDevice?.id,
       cleanSrcIp,
+      attempt.siteId,
     );
 
     const deviceLabel =
@@ -190,6 +193,7 @@ export function buildNetworkAnomalyAlerts(state: WorkspaceState): NetworkAnomaly
       undefined,
       matchedDevice?.id ?? ev.deviceId,
       sourceIp,
+      integrationById.get(ev.sourceIntegrationId)?.siteId,
     );
     const integration = integrationById.get(ev.sourceIntegrationId);
     const deviceLabel =
