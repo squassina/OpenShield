@@ -1418,6 +1418,8 @@ export class OpenShieldStore {
         }
         if (hint.ip && validHintMac && existing.mac.toUpperCase() === validHintMac) {
           existing.ip = hint.ip;
+          // The device can have moved from another site.
+          existing.siteId = siteId;
         }
         if (
           hint.hostname &&
