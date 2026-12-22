@@ -1,15 +1,13 @@
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import type {
   AiSensitivityConfig,
   Incident,
   NetworkDevice,
   OpenShieldEventV1,
 } from '../src/types/openshield.ts';
+import { canonicalIp } from './adapters/firewallAdapter.ts';
 import { buildSanitizedContext } from './geminiSanitizer.ts';
-
-function normalizeIp(ip: string): string {
-  return ip.trim().replace(/^::ffff:/i, '');
-}
 
 export function correlateEventIntoIncidents(
   event: OpenShieldEventV1,
@@ -41,34 +39,41 @@ export function correlateEventIntoIncidents(
     return { updatedIncident: null, created: false };
   }
 
-  const rawSrcIp =
-    typeof event.payload.srcIp === 'string'
-      ? normalizeIp(event.payload.srcIp)
-      : typeof event.payload.clientIp === 'string'
-        ? normalizeIp(event.payload.clientIp)
-        : '';
+  // A source can be an address or a CrowdSec range. Other values, such as a domain or a hash, are ignored.
+  const addressOf = (value: unknown) => {
+    const address = typeof value === 'string' ? canonicalIp(value).replace(/^(\d+(?:\.\d+){3}):\d+$/, '$1') : '';
+    return isIP(address.split('/')[0]) ? address : '';
+  };
+  const { payload } = event;
+  const sourceIp = addressOf(payload.srcIp);
+  const clientIp = addressOf(payload.clientIp);
+  const iocIp =
+    event.eventType === 'threat.ioc' ? addressOf(payload.externalIndicator) || addressOf(payload.indicator) : '';
 
+  const localIp = sourceIp || clientIp || iocIp;
   const matchedDevice =
     devices.find((d) => d.id === event.deviceId) ??
-    (rawSrcIp
-      ? devices.find((d) => normalizeIp(d.ip) === rawSrcIp)
-      : undefined);
+    (localIp ? devices.find((d) => canonicalIp(d.ip) === localIp) : undefined);
+  // An unknown client that contacted a threat is not the threat.
+  const rawSrcIp = matchedDevice ? localIp : sourceIp || iocIp || clientIp;
 
   const isRouterAccess = event.eventType === 'router.access_attempt';
-  const deviceId =
-    matchedDevice?.id ??
-    event.deviceId ??
-    (isRouterAccess && rawSrcIp ? `src-${rawSrcIp}` : 'dev-lan-unknown');
-  const deviceHostname =
-    matchedDevice?.hostname ??
-    (isRouterAccess && rawSrcIp ? rawSrcIp : 'dispositivo-lan');
+  // A known device is identified by its ID. Any other source is identified by its exact address.
+  const srcIp =
+    rawSrcIp && (!matchedDevice || (isRouterAccess && canonicalIp(matchedDevice.ip) !== rawSrcIp))
+      ? rawSrcIp
+      : undefined;
+  const deviceId = matchedDevice?.id ?? (srcIp ? `src-${srcIp}` : (event.deviceId ?? 'dev-lan-unknown'));
+  const deviceHostname = matchedDevice?.hostname ?? srcIp ?? 'dispositivo-lan';
 
-  // Look for an existing open/investigating incident on the same device or attacker IP
   const existing = incidents.find(
     (inc) =>
       (inc.status === 'open' || inc.status === 'investigating') &&
-      (inc.deviceId === deviceId ||
-        (rawSrcIp && (inc.title.includes(rawSrcIp) || inc.riskFactors.some((r) => r.includes(rawSrcIp))))),
+      (srcIp
+        ? inc.srcIp === srcIp || inc.deviceId === `src-${srcIp}`
+        : (inc.deviceId === deviceId && !inc.srcIp) ||
+          // Opened before the device was discovered.
+          (matchedDevice !== undefined && inc.srcIp === canonicalIp(matchedDevice.ip))),
   );
 
   if (existing) {
@@ -114,6 +119,7 @@ export function correlateEventIntoIncidents(
     ],
     deviceId,
     deviceHostname,
+    srcIp,
     siteId: matchedDevice?.siteId ?? activeSiteId,
     dataSource: event.dataSource ?? 'mock',
     eventIds: [event.eventId],

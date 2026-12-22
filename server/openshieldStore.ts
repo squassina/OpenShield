@@ -21,7 +21,6 @@ import type {
   NotificationTriggerEvent,
   OpenShieldEventV1,
   OperatingContext,
-  OperatingProfile,
   PeriodicSyncConfig,
   PolicyRule,
   RouterAccessAttempt,
@@ -2874,12 +2873,17 @@ export class OpenShieldStore {
     const ttl = Math.max(60, Math.min(3600, Math.round(ttlSeconds || 900)));
     const executionId = `act-${crypto.randomUUID().slice(0, 8)}`;
 
+    const srcIp = canonicalIp(attempt.srcIp);
+    const device = this.state.devices.find((d) => canonicalIp(d.ip) === srcIp);
     let incident = attempt.linkedIncidentId
       ? this.state.incidents.find((i) => i.id === attempt.linkedIncidentId)
       : this.state.incidents.find(
           (i) =>
             (i.status === 'open' || i.status === 'investigating') &&
-            (i.title.includes(attempt.srcIp) || i.riskFactors.some((r) => r.includes(attempt.srcIp))),
+            (i.srcIp === srcIp ||
+              i.deviceId === `src-${attempt.srcIp}` ||
+              // The correlator identifies a known device by its ID, without srcIp.
+              (device !== undefined && !i.srcIp && i.deviceId === device.id)),
         );
 
     if (!incident) {
@@ -2897,6 +2901,7 @@ export class OpenShieldStore {
         ],
         deviceId: `src-${attempt.srcIp}`,
         deviceHostname: attempt.srcIp,
+        srcIp,
         siteId: attempt.siteId,
         dataSource: 'live',
         eventIds: [],
@@ -2988,6 +2993,38 @@ export class OpenShieldStore {
     return this.getState();
   }
 
+  /** Tries every live DNS server. If any fails, records the result of each one and throws. */
+  private async pushDnsRuleToServers(
+    eventType: 'dns.added' | 'dns.list_updated',
+    domain: string,
+    listStatus: DnsInsight['listStatus'],
+  ): Promise<string[]> {
+    const by = this.currentActor();
+    const notes: string[] = [];
+    let failed = false;
+    for (const server of this.state.integrations.filter((a) => a.domain === 'dns' && a.mode === 'live')) {
+      const cred = this.getCredential(server);
+      try {
+        notes.push(
+          await pushDnsRuleLive(server.kind, server.name, server.liveEndpointUrl, domain, listStatus, {
+            username: cred?.username,
+            secret: cred?.secret,
+          }),
+        );
+      } catch (err) {
+        failed = true;
+        notes.push(`${server.name}: falhou (${err instanceof Error ? err.message : 'erro desconhecido'})`);
+      }
+    }
+    if (failed) {
+      const detail = `Alteração de "${domain}" para "${listStatus}" incompleta. ${notes.join(' · ')}`;
+      this.addAudit({ eventType, ...by, targetId: domain, outcome: 'denied', detail });
+      this.notify();
+      throw new Error(detail);
+    }
+    return notes;
+  }
+
   async addDnsInsight(input: {
     domain: string;
     category?: DnsInsight['category'];
@@ -3013,24 +3050,8 @@ export class OpenShieldStore {
     const hostname = input.deviceHostname?.trim() || 'manual-lan';
 
     this.assertManualDnsChange(normalized, listStatus);
-    let syncNotes: string[] = [];
-    if (listStatus !== 'monitored') {
-      const liveDnsAdapters = this.state.integrations.filter(
-        (a) => a.domain === 'dns' && a.mode === 'live',
-      );
-      for (const dnsAdapter of liveDnsAdapters) {
-        const cred = this.getCredential(dnsAdapter);
-        const note = await pushDnsRuleLive(
-          dnsAdapter.kind,
-          dnsAdapter.name,
-          dnsAdapter.liveEndpointUrl,
-          normalized,
-          listStatus,
-          { username: cred?.username, secret: cred?.secret },
-        );
-        syncNotes.push(note);
-      }
-    }
+    const syncNotes =
+      listStatus === 'monitored' ? [] : await this.pushDnsRuleToServers('dns.added', normalized, listStatus);
 
     const matchingEntries = this.state.dnsInsights.filter(
       (d) => d.domain.trim().toLowerCase() === normalized,
@@ -3082,23 +3103,7 @@ export class OpenShieldStore {
     }
 
     this.assertManualDnsChange(item.domain, listStatus);
-    const liveDnsAdapters = this.state.integrations.filter(
-      (a) => a.domain === 'dns' && a.mode === 'live',
-    );
-    const syncNotes: string[] = [];
-
-    for (const dnsAdapter of liveDnsAdapters) {
-      const cred = this.getCredential(dnsAdapter);
-      const note = await pushDnsRuleLive(
-        dnsAdapter.kind,
-        dnsAdapter.name,
-        dnsAdapter.liveEndpointUrl,
-        item.domain,
-        listStatus,
-        { username: cred?.username, secret: cred?.secret },
-      );
-      syncNotes.push(note);
-    }
+    const syncNotes = await this.pushDnsRuleToServers('dns.list_updated', item.domain, listStatus);
 
     const suffix = syncNotes.length > 0 ? ` (${syncNotes.join(' · ')})` : '';
     const domLow = item.domain.trim().toLowerCase();
@@ -3364,27 +3369,21 @@ export class OpenShieldStore {
 
   private resolveIncidentTargetIp(incident: Incident): { targetIp?: string; targetSegment?: string } {
     const dev = this.state.devices.find((d) => d.id === incident.deviceId);
-    const related = this.state.events.filter((e) => incident.eventIds.includes(e.eventId));
-    for (const ev of related) {
-      if (ev.eventType === 'router.access_attempt' && typeof ev.payload.srcIp === 'string' && ev.payload.srcIp.trim()) {
-        return { targetIp: normalizeIpAddress(ev.payload.srcIp), targetSegment: dev?.segment };
-      }
-    }
-    if (dev?.ip) {
-      return { targetIp: normalizeIpAddress(dev.ip), targetSegment: dev.segment };
-    }
-    for (const ev of related) {
-      const candidate =
-        (typeof ev.payload.srcIp === 'string' && ev.payload.srcIp) ||
-        (typeof ev.payload.externalIndicator === 'string' && ev.payload.externalIndicator) ||
-        (typeof ev.payload.indicator === 'string' && ev.payload.indicator) ||
-        (typeof ev.payload.clientIp === 'string' && ev.payload.clientIp) ||
-        '';
-      if (candidate.trim()) {
-        return { targetIp: normalizeIpAddress(candidate), targetSegment: dev?.segment };
-      }
-    }
-    return { targetIp: undefined, targetSegment: dev?.segment };
+    // Only the first event names the source of the incident. Later ones may come from other addresses.
+    const first = this.state.events.find((e) => e.eventId === incident.eventIds[0]);
+    const firstSource = [
+      first?.payload.srcIp,
+      first?.payload.externalIndicator,
+      first?.payload.indicator,
+      first?.payload.clientIp,
+    ].find((value): value is string => typeof value === 'string' && value.trim() !== '');
+    const target =
+      incident.srcIp ??
+      // Incidents saved by older versions have no srcIp.
+      (incident.deviceId.startsWith('src-') ? incident.deviceId.slice(4) : undefined) ??
+      (first?.eventType === 'router.access_attempt' ? firstSource : undefined) ??
+      (dev?.ip || firstSource);
+    return { targetIp: target ? normalizeIpAddress(target) : undefined, targetSegment: dev?.segment };
   }
 
   async proposePolicyAction(input: {

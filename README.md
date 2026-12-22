@@ -182,6 +182,7 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 ### Segurança de Credenciais e Backup
 
 - Uma credencial salva pertence ao destino. Se o protocolo, o host ou a porta de um serviço ou webhook mudar, ou o servidor SMTP (host, porta ou modo de segurança), ela é **apagada**, a menos que uma nova senha venha na mesma alteração. Isso também vale ao restaurar um backup. Trocar o chat do Telegram mantém o token.
+- Redirecionamentos são recusados, para não enviar credenciais a outro servidor. Informe a URL final de cada serviço ou webhook. Por exemplo, use `https://` se o serviço redireciona de `http://` para `https://`.
 - Senhas, API Keys e tokens gravados na UI ficam na tabela protegida do SQLite local (**cofre write-only**) e **nunca são devolvidos para o navegador** nem incluídos em exportações.
 - O recurso **Exportar Backup JSON** gera um arquivo **sanitizado** (estrutura de sites, dispositivos, integrações, políticas e URLs, **sem credenciais**). Ao restaurar um backup em outro host, basta re-inserir as senhas necessárias nos serviços.
 
