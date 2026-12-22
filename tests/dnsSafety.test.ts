@@ -46,8 +46,9 @@ describe('AdGuard Home custom rules', () => {
   });
 
   it.each([[[]], [null]])('may be empty (%j)', async (empty) => {
+    adguard.adguardRules = [];
     adguard.override = (path) =>
-      path === '/control/filtering/status' ? { json: { user_rules: empty } } : undefined;
+      path === '/control/filtering/status' && adguard.writes.length === 0 ? { json: { user_rules: empty } } : undefined;
     await push('blocked');
     expect(adguard.adguardRules).toEqual(['||ads.test^']);
   });
@@ -192,4 +193,53 @@ it('leaves a disabled Pi-hole rule alone', async () => {
   vi.unstubAllGlobals();
   expect(result).toMatchObject({ status: 'failed', ruleCreated: false });
   expect(server.writes).toEqual([]);
+});
+
+describe.each(servers)("the owner's choice on $kind", ({ kind, fake, set, isBlocked, isDelete, isRead }) => {
+  let server: FakeGateway;
+  beforeEach(() => {
+    const network = new FakeNetwork();
+    server = network.add(fake, 'http://dns.test');
+    vi.stubGlobal('fetch', network.fetch);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const push = (status: 'blocked' | 'allowed' | 'monitored') =>
+    pushDnsRuleLive(kind, 'DNS', 'http://dns.test', 'ads.test', status, { username: 'user', secret: 'secret' });
+  const isAllowed = () =>
+    server.piholeRules.has('allow/ads.test') ||
+    server.adguardRules.includes('@@||ads.test^') ||
+    server.technitiumAllowed.has('ads.test');
+
+  it('replaces the opposite rule', async () => {
+    for (const status of ['blocked', 'allowed', 'blocked', 'monitored', 'allowed', 'monitored'] as const) {
+      await push(status);
+      expect([isBlocked(server), isAllowed()]).toEqual([status === 'blocked', status === 'allowed']);
+    }
+  });
+
+  it('is not reported as done when the server refuses it', async () => {
+    const refusals = [{ status: 500 }, { json: { status: 'invalid-token' } }];
+    for (const reply of refusals) {
+      server.override = (path, method) => (isRead(path, method) ? undefined : reply);
+      await expect(push('blocked')).rejects.toThrow();
+    }
+    server.override = undefined;
+    set(server, 'blocked');
+    for (const reply of refusals) {
+      server.override = (path, method, body) => (isDelete(path, method, body) ? reply : undefined);
+      await expect(push('monitored')).rejects.toThrow();
+      expect(isBlocked(server)).toBe(true);
+    }
+  });
+});
+
+it('enables a disabled Pi-hole rule when the owner blocks the domain', async () => {
+  const network = new FakeNetwork();
+  const server = network.add('pihole', 'http://dns.test');
+  server.piholeRules.set('deny/ads.test', { enabled: false, comment: 'owner' });
+  vi.stubGlobal('fetch', network.fetch);
+  await pushDnsRuleLive('pihole-v6', 'DNS', 'http://dns.test', 'ads.test', 'blocked', { secret: 'secret' });
+  vi.unstubAllGlobals();
+  expect(server.piholeRules.get('deny/ads.test')?.enabled).toBe(true);
 });

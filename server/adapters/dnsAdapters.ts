@@ -563,10 +563,13 @@ interface DnsDomainRules {
   allowed: boolean;
 }
 
+/** Defaults to `block` in a rule client. */
+type DnsRuleList = 'block' | 'allow';
+
 interface DnsRuleClient {
   read: () => Promise<DnsDomainRules>;
-  add: () => Promise<void>;
-  remove: () => Promise<void>;
+  add: (list?: DnsRuleList) => Promise<void>;
+  remove: (list?: DnsRuleList) => Promise<void>;
   close?: () => Promise<unknown>;
 }
 
@@ -591,18 +594,18 @@ async function openPiholeRules(name: string, baseUrl: string, domain: string, cr
         allowed: allow !== undefined && allow.enabled !== false,
       };
     },
-    add: async () => {
-      const res = await boundedFetchJson(`${baseUrl}/api/domains/deny/exact`, {
+    add: async (list = 'block') => {
+      const res = await boundedFetchJson(`${baseUrl}/api/domains/${list === 'block' ? 'deny' : 'allow'}/exact`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ domain, comment: 'Bloqueio temporário do OpenShield', enabled: true }),
+        body: JSON.stringify({ domain, comment: 'Gerenciado pelo OpenShield', enabled: true }),
         timeoutMs: 5000,
       });
       if (!res.ok) throw new Error(`${name} recusou regra DNS (HTTP ${res.status}).`);
     },
-    remove: async () => {
+    remove: async (list = 'block') => {
       const res = await boundedFetchJson(
-        `${baseUrl}/api/domains/deny/exact/${encodeURIComponent(domain)}`,
+        `${baseUrl}/api/domains/${list === 'block' ? 'deny' : 'allow'}/exact/${encodeURIComponent(domain)}`,
         { method: 'DELETE', headers, timeoutMs: 4000 },
       );
       if (!res.ok) throw new Error(`${name} recusou a remoção da regra DNS (HTTP ${res.status}).`);
@@ -615,6 +618,7 @@ async function openPiholeRules(name: string, baseUrl: string, domain: string, cr
 function openAdguardRules(name: string, baseUrl: string, domain: string, credentials: DnsCredentials): DnsRuleClient {
   const headers = adguardHeaders(credentials);
   const blockRule = `||${domain}^`;
+  const ruleOf = (list: DnsRuleList) => (list === 'block' ? blockRule : `@@${blockRule}`);
   const readRules = () => readAdguardRules(name, baseUrl, headers);
   return {
     read: async () => {
@@ -624,9 +628,9 @@ function openAdguardRules(name: string, baseUrl: string, domain: string, credent
         allowed: rules.some((rule) => rule.startsWith(`@@||${domain}^`)),
       };
     },
-    add: async () => writeAdguardRules(baseUrl, headers, [...(await readRules()), blockRule]),
-    remove: async () =>
-      writeAdguardRules(baseUrl, headers, (await readRules()).filter((rule) => rule !== blockRule)),
+    add: async (list = 'block') => writeAdguardRules(baseUrl, headers, [...(await readRules()), ruleOf(list)]),
+    remove: async (list = 'block') =>
+      writeAdguardRules(baseUrl, headers, (await readRules()).filter((rule) => rule !== ruleOf(list))),
   };
 }
 
@@ -653,10 +657,11 @@ function openTechnitiumRules(name: string, baseUrl: string, domain: string, cred
     // Technitium may answer with a subdomain when the requested name has no rule.
     return reply.domain.toLowerCase() === domain && reply.records.length > 0;
   };
+  const zone = (list: DnsRuleList) => (list === 'block' ? 'blocked' : 'allowed');
   return {
     read: async () => ({ block: (await has('blocked')) ? 'enabled' : 'absent', allowed: await has('allowed') }),
-    add: async () => void (await call('blocked/add', 'POST')),
-    remove: async () => void (await call('blocked/delete', 'POST')),
+    add: async (list = 'block') => void (await call(`${zone(list)}/add`, 'POST')),
+    remove: async (list = 'block') => void (await call(`${zone(list)}/delete`, 'POST')),
   };
 }
 
@@ -675,7 +680,7 @@ export function selectLiveDnsServers(integrations: IntegrationAdapter[]): Integr
 }
 
 function withDnsRules<T>(
-  server: IntegrationAdapter,
+  server: Pick<IntegrationAdapter, 'kind' | 'name' | 'liveEndpointUrl'>,
   domain: string,
   credentials: DnsCredentials,
   task: (rules: DnsRuleClient) => Promise<T>,
@@ -752,105 +757,32 @@ export async function removeTemporaryDnsBlock(
   }
 }
 
+/** Applies the owner's choice for a domain. Throws unless the server confirms the result. */
 export async function pushDnsRuleLive(
-  ...args: Parameters<typeof writeManualDnsRule>
-): Promise<string> {
-  const [kind, , endpointUrl] = args;
-  return runOnDnsServer(dnsBaseUrl(kind, endpointUrl), () => writeManualDnsRule(...args));
-}
-
-async function writeManualDnsRule(
   kind: string,
   adapterName: string,
   endpointUrl: string,
   domain: string,
   listStatus: DnsInsight['listStatus'],
-  credentials?: DnsCredentials,
+  credentials: DnsCredentials = {},
 ): Promise<string> {
-  if (kind === 'pihole-v6') {
-    const baseUrl = dnsBaseUrl(kind, endpointUrl);
-    const headers = await resolvePiholeHeaders(baseUrl, credentials?.secret);
+  if (!(kind in DNS_RULE_CLIENTS)) return `${adapterName}: estado registrado`;
 
-    if (listStatus === 'blocked' || listStatus === 'allowed') {
-      const listType = listStatus === 'blocked' ? 'deny' : 'allow';
-      const res = await boundedFetchJson(`${baseUrl}/api/domains/${listType}/exact`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          domain,
-          comment: 'Gerenciado pelo OpenShield',
-          enabled: true,
-        }),
-        timeoutMs: 5000,
-      });
-      if (!res.ok) {
-        throw new Error(`${adapterName} recusou regra DNS (HTTP ${res.status}).`);
-      }
-      return `${adapterName}: domínio adicionado à lista ${listType}`;
+  const block = listStatus === 'blocked' ? 'enabled' : 'absent';
+  const allowed = listStatus === 'allowed';
+  return withDnsRules({ kind, name: adapterName, liveEndpointUrl: endpointUrl }, domain, credentials, async (rules) => {
+    const current = await rules.read();
+    if (current.block !== 'absent' && current.block !== block) await rules.remove('block');
+    if (current.allowed && !allowed) await rules.remove('allow');
+    if (block === 'enabled' && current.block !== 'enabled') await rules.add('block');
+    if (allowed && !current.allowed) await rules.add('allow');
+
+    const after = await rules.read();
+    if (after.block !== block || after.allowed !== allowed) {
+      throw new Error(`${adapterName} não confirmou a alteração de "${domain}". Verifique as regras no servidor DNS.`);
     }
-
-    // Reverting to monitored: best-effort remove from deny/allow exact lists
-    for (const listType of ['deny', 'allow']) {
-      try {
-        await boundedFetchJson(
-          `${baseUrl}/api/domains/${listType}/exact/${encodeURIComponent(domain)}`,
-          { method: 'DELETE', headers, timeoutMs: 4000 },
-        );
-      } catch {
-        // Ignore if domain was not on that list
-      }
-    }
-    return `${adapterName}: regra temporária removida (modo monitorado)`;
-  }
-
-  if (kind === 'adguard-home') {
-    const baseUrl = dnsBaseUrl(kind, endpointUrl);
-    const headers = adguardHeaders(credentials);
-    // set_rules replaces the whole list, so nothing is written unless the current list was read.
-    const currentRules = await readAdguardRules(adapterName, baseUrl, headers);
-
-    const blockRule = `||${domain}^`;
-    const allowRule = `@@||${domain}^`;
-    const cleanedRules = currentRules.filter((r) => r !== blockRule && r !== allowRule);
-
-    if (listStatus === 'blocked') cleanedRules.push(blockRule);
-    else if (listStatus === 'allowed') cleanedRules.push(allowRule);
-
-    await writeAdguardRules(baseUrl, headers, cleanedRules);
     return listStatus === 'monitored'
-      ? `${adapterName}: regra removida (monitorado)`
-      : `${adapterName}: regra aplicada`;
-  }
-
-  if (kind === 'technitium-dns') {
-    const baseUrl = dnsBaseUrl(kind, endpointUrl);
-    const tokenParam = credentials?.secret ? `token=${encodeURIComponent(credentials.secret)}&` : '';
-    if (listStatus === 'blocked') {
-      const res = await boundedFetchJson(
-        `${baseUrl}/api/blocked/add?${tokenParam}domain=${encodeURIComponent(domain)}`,
-        { method: 'POST', timeoutMs: 5000 },
-      );
-      if (!res.ok) throw new Error(`${adapterName} recusou bloqueio DNS (HTTP ${res.status}).`);
-      return `${adapterName}: adicionado em Blocked Zones`;
-    }
-    if (listStatus === 'allowed') {
-      const res = await boundedFetchJson(
-        `${baseUrl}/api/allowed/add?${tokenParam}domain=${encodeURIComponent(domain)}`,
-        { method: 'POST', timeoutMs: 5000 },
-      );
-      if (!res.ok) throw new Error(`${adapterName} recusou permissão DNS (HTTP ${res.status}).`);
-      return `${adapterName}: adicionado em Allowed Zones`;
-    }
-    try {
-      await boundedFetchJson(
-        `${baseUrl}/api/blocked/delete?${tokenParam}domain=${encodeURIComponent(domain)}`,
-        { method: 'POST', timeoutMs: 4000 },
-      );
-    } catch {
-      // Ignore if absent
-    }
-    return `${adapterName}: regra removida (monitorado)`;
-  }
-
-  return `${adapterName}: estado registrado`;
+      ? `${adapterName}: nenhuma regra para o domínio (monitorado)`
+      : `${adapterName}: ${allowed ? 'liberação' : 'bloqueio'} confirmado(a)`;
+  });
 }

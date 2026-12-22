@@ -7,6 +7,23 @@ export interface BoundedFetchOptions {
   timeoutMs?: number;
 }
 
+/**
+ * The only `fetch` of the backend. Redirects are refused, because `fetch` would send custom
+ * headers and the body, which can hold credentials, to the new destination.
+ */
+export async function fetchWithoutRedirect(url: string, init: RequestInit): Promise<Response> {
+  const response = await fetch(url, { ...init, redirect: 'manual' });
+  if (response.status >= 300 && response.status < 400 && response.status !== 304) {
+    await response.body?.cancel();
+    const location = response.headers.get('location') ?? '';
+    const target = URL.canParse(location, url) ? new URL(location, url).origin : 'destino desconhecido';
+    throw new Error(
+      `${new URL(url).host} redirecionou para ${target}. Redirecionamentos são recusados para proteger credenciais; configure a URL final.`,
+    );
+  }
+  return response;
+}
+
 export async function boundedFetchJson<T>(
   url: string,
   options: BoundedFetchOptions = {},
@@ -16,7 +33,7 @@ export async function boundedFetchJson<T>(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(url, {
+    const response = await fetchWithoutRedirect(url, {
       method: options.method ?? 'GET',
       headers: {
         Accept: 'application/json',
@@ -81,7 +98,7 @@ export async function boundedFetchText(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(url, {
+    const response = await fetchWithoutRedirect(url, {
       method: options.method ?? 'GET',
       headers: {
         Accept: 'text/plain, application/openmetrics-text;version=0.0.1, */*',
