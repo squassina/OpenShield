@@ -561,6 +561,8 @@ async function writeAdguardRules(baseUrl: string, headers: Record<string, string
 interface DnsDomainRules {
   block: 'absent' | 'enabled' | 'disabled';
   allowed: boolean;
+  /** A disabled allow rule has no effect, but it prevents a new one. */
+  allowDisabled?: boolean;
 }
 
 /** Defaults to `block` in a rule client. */
@@ -592,6 +594,7 @@ async function openPiholeRules(name: string, baseUrl: string, domain: string, cr
       return {
         block: !deny ? 'absent' : deny.enabled === false ? 'disabled' : 'enabled',
         allowed: allow !== undefined && allow.enabled !== false,
+        allowDisabled: allow?.enabled === false,
       };
     },
     add: async (list = 'block') => {
@@ -782,6 +785,7 @@ export async function pushDnsRuleLive(
     if (current.allowed && !allowed) await rules.remove('allow');
     if (current.block !== 'absent' && current.block !== block) await rules.remove('block');
     if (block === 'enabled' && current.block !== 'enabled') await rules.add('block');
+    if (allowed && current.allowDisabled) await rules.remove('allow');
     if (allowed && !current.allowed) await rules.add('allow');
 
     const after = await rules.read();

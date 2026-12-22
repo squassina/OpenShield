@@ -130,3 +130,65 @@ it.each(['indicator', 'externalIndicator'])('separates threats that only have an
   const domain = ingest('threat.ioc', { [field]: 'evil.test' }).correlatedIncidentId;
   expect(store.getState().incidents.find((i) => i.id === domain)?.srcIp).toBeUndefined();
 });
+
+it('blocks the threat, not the unknown client that contacted it', async () => {
+  const { store, ingest, target } = createStore();
+  const payload = { clientIp: '192.168.1.50', externalIndicator: '203.0.113.12' };
+  const unknown = ingest('threat.ioc', payload).correlatedIncidentId;
+  expect(await target(unknown)).toBe('203.0.113.12');
+  // A known client keeps its own incident.
+  store['upsertDiscoveredDevices'](
+    [{ id: 'cam', hostname: 'cam', ip: '192.168.1.50', segment: 'lan', deviceType: 'iot' }],
+    'site-home',
+  );
+  const known = ingest('threat.ioc', payload).correlatedIncidentId;
+  expect(known).not.toBe(unknown);
+  expect(await target(known)).toBe('192.168.1.50');
+});
+
+it('continues the incident of an address after its device is discovered', async () => {
+  const { store, ingest, target } = createStore();
+  const before = ingest('ids.alert', { srcIp: '192.168.1.50' }).correlatedIncidentId;
+  store['upsertDiscoveredDevices'](
+    [{ id: 'cam', hostname: 'cam', ip: '192.168.1.50', segment: 'lan', deviceType: 'iot' }],
+    'site-home',
+  );
+  expect(ingest('ids.alert', { srcIp: '192.168.1.50' }).correlatedIncidentId).toBe(before);
+  expect(await target(before)).toBe('192.168.1.50');
+});
+
+it('ignores a source that is not an address, but keeps ranges apart', () => {
+  const { store, ingest } = createStore();
+  const srcIpOf = (srcIp: string, indicator?: string) => {
+    const id = ingest('threat.ioc', { srcIp, indicator }).correlatedIncidentId;
+    return store.getState().incidents.find((i) => i.id === id)?.srcIp;
+  };
+  expect(srcIpOf('unknown', '203.0.113.12')).toBe('203.0.113.12');
+  expect(srcIpOf('unknown')).toBeUndefined();
+  expect(srcIpOf('198.51.100.0/24')).toBe('198.51.100.0/24');
+  expect(srcIpOf('192.0.2.0/24')).toBe('192.0.2.0/24');
+});
+
+it.each([true, false])('links the alert of a device to its own incident (own incident first: %s)', (ownFirst) => {
+  const { store, ingest } = createStore();
+  store['upsertDiscoveredDevices'](
+    [{ id: 'cam', hostname: 'cam', ip: '192.168.1.50', segment: 'lan', deviceType: 'iot' }],
+    'site-home',
+  );
+  const own = () => ingest('router.access_attempt', { srcIp: '192.168.1.50' }).correlatedIncidentId;
+  const attack = () => ingest('router.access_attempt', { srcIp: '203.0.113.9' }, 'cam').correlatedIncidentId;
+  const [first, second] = ownFirst ? [own(), attack()] : [attack(), own()];
+  const [ownId, attackId] = ownFirst ? [first, second] : [second, first];
+  const link = (srcIp: string) => {
+    const state = store.getState();
+    state.events = [];
+    state.routerAccessAttempts = [{
+      id: 'rtr', sourceIntegrationId: 'gw', siteId: state.context.activeSiteId, srcIp, service: 'ssh', attemptsCount: 9,
+      firstSeenAt: new Date().toISOString(), lastSeenAt: new Date().toISOString(), severity: 'critical',
+      status: 'observed', lastMessage: 'x', sampleLines: [],
+    }];
+    return JSON.stringify(buildNetworkAnomalyAlerts(state));
+  };
+  expect(link('192.168.1.50')).toContain(ownId);
+  expect(link('203.0.113.9')).toContain(attackId);
+});

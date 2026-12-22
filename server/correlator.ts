@@ -39,18 +39,23 @@ export function correlateEventIntoIncidents(
     return { updatedIncident: null, created: false };
   }
 
-  const { srcIp: payloadSrcIp, clientIp, externalIndicator, indicator } = event.payload;
-  const addressOf = (value: unknown) => (typeof value === 'string' ? canonicalIp(value) : '');
-  // An indicator can also be a domain or a hash.
-  const iocAddress =
-    event.eventType === 'threat.ioc' ? [externalIndicator, indicator].map(addressOf).find((ip) => isIP(ip)) : undefined;
-  const rawSrcIp = addressOf(payloadSrcIp) || addressOf(clientIp) || iocAddress || '';
+  // A source can be an address or a CrowdSec range. Other values, such as a domain or a hash, are ignored.
+  const addressOf = (value: unknown) => {
+    const address = typeof value === 'string' ? canonicalIp(value) : '';
+    return isIP(address.split('/')[0]) ? address : '';
+  };
+  const { payload } = event;
+  const sourceIp = addressOf(payload.srcIp);
+  const clientIp = addressOf(payload.clientIp);
+  const iocIp =
+    event.eventType === 'threat.ioc' ? addressOf(payload.externalIndicator) || addressOf(payload.indicator) : '';
 
+  const localIp = sourceIp || clientIp || iocIp;
   const matchedDevice =
     devices.find((d) => d.id === event.deviceId) ??
-    (rawSrcIp
-      ? devices.find((d) => canonicalIp(d.ip) === rawSrcIp)
-      : undefined);
+    (localIp ? devices.find((d) => canonicalIp(d.ip) === localIp) : undefined);
+  // An unknown client that contacted a threat is not the threat.
+  const rawSrcIp = matchedDevice ? localIp : sourceIp || iocIp || clientIp;
 
   const isRouterAccess = event.eventType === 'router.access_attempt';
   // A known device is identified by its ID. Any other source is identified by its exact address.
@@ -66,7 +71,9 @@ export function correlateEventIntoIncidents(
       (inc.status === 'open' || inc.status === 'investigating') &&
       (srcIp
         ? inc.srcIp === srcIp || inc.deviceId === `src-${srcIp}`
-        : inc.deviceId === deviceId && !inc.srcIp),
+        : (inc.deviceId === deviceId && !inc.srcIp) ||
+          // Opened before the device was discovered.
+          (matchedDevice !== undefined && inc.srcIp === canonicalIp(matchedDevice.ip))),
   );
 
   if (existing) {

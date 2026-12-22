@@ -234,14 +234,14 @@ describe.each(servers)("the owner's choice on $kind", ({ kind, fake, set, isBloc
   });
 });
 
-it('enables a disabled Pi-hole rule when the owner blocks the domain', async () => {
+it.each([['blocked', 'deny'], ['allowed', 'allow']] as const)('enables a disabled Pi-hole rule (%s)', async (status, list) => {
   const network = new FakeNetwork();
   const server = network.add('pihole', 'http://dns.test');
-  server.piholeRules.set('deny/ads.test', { enabled: false, comment: 'owner' });
+  server.piholeRules.set(`${list}/ads.test`, { enabled: false, comment: 'owner' });
   vi.stubGlobal('fetch', network.fetch);
-  await pushDnsRuleLive('pihole-v6', 'DNS', 'http://dns.test', 'ads.test', 'blocked', { secret: 'secret' });
+  await pushDnsRuleLive('pihole-v6', 'DNS', 'http://dns.test', 'ads.test', status, { secret: 'secret' });
   vi.unstubAllGlobals();
-  expect(server.piholeRules.get('deny/ads.test')?.enabled).toBe(true);
+  expect(server.piholeRules.get(`${list}/ads.test`)?.enabled).toBe(true);
 });
 
 it.each(['blocked', 'monitored'] as const)('changes nothing on AdGuard if a custom allow rule prevents "%s"', async (status) => {
