@@ -711,11 +711,18 @@ export class OpenShieldStore {
     });
   }
 
+  /** Sites can use the same private addresses, so a block is about a device of the incident's site. */
+  private isBlockTarget(exec: ActionExecution, device: NetworkDevice): boolean {
+    const incident = this.state.incidents.find((i) => i.id === exec.incidentId);
+    return (
+      canonicalIp(device.ip) === canonicalIp(exec.targetIp ?? '') && (!incident || device.siteId === incident.siteId)
+    );
+  }
+
   private releaseBlockedItems(exec: ActionExecution, reason: RemovalReason): void {
     if (isFirewallBlock(exec) && exec.targetIp && this.listOutstandingBlocks({ ip: exec.targetIp }).length === 0) {
-      const ip = canonicalIp(exec.targetIp);
       for (const dev of this.state.devices) {
-        if (dev.status === 'isolated' && canonicalIp(dev.ip) === ip) dev.status = 'attention';
+        if (dev.status === 'isolated' && this.isBlockTarget(exec, dev)) dev.status = 'attention';
       }
     }
     if (isDnsBlock(exec) && exec.targetDomain && exec.enforcementMode === 'live') {
@@ -887,8 +894,7 @@ export class OpenShieldStore {
         if (insight.domain.trim().toLowerCase() === domain) insight.listStatus = 'blocked';
       }
     } else {
-      const ip = canonicalIp(exec.targetIp ?? '');
-      const device = this.state.devices.find((d) => canonicalIp(d.ip) === ip);
+      const device = this.state.devices.find((d) => this.isBlockTarget(exec, d));
       if (device && device.deviceType !== 'router') device.status = 'isolated';
     }
     onConfirmed();

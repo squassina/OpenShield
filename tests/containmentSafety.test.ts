@@ -116,7 +116,7 @@ function startWith(
   const state = new OpenShieldStore(persistence).getState();
   state.integrations = integrations;
   state.executions = executions;
-  state.devices = [{ id: 'dev-1', hostname: 'cam', ip: IP, status: 'isolated' }] as WorkspaceState['devices'];
+  state.devices = [{ id: 'dev-1', hostname: 'cam', ip: IP, siteId: 'site-home', status: 'isolated' }] as WorkspaceState['devices'];
   state.incidents = [
     { id: 'inc-1', siteId: 'site-home', status: 'contained', eventIds: [] },
   ] as unknown as WorkspaceState['incidents'];
@@ -866,6 +866,30 @@ it.each(['site-home', 'site-b'])('sends a block only to the gateway of the site 
   for (const [site, gateway] of Object.entries(gateways)) {
     expect((gateway.nftRules ?? []).some((rule) => rule.ip === '203.0.113.9'), site).toBe(site === siteId);
   }
+});
+
+it.each(['site-home', 'site-b'])('isolates and releases only the device of the blocked site (%s)', async (siteId) => {
+  newGateway();
+  network.add('openwrt', 'http://192.0.2.2');
+  const siteB = { ...service('gw-b', 'openwrt-rpcd', 'http://192.0.2.2'), siteId: 'site-b' };
+  const store = startForNewBlock([OPENWRT, siteB]);
+  for (const site of ['site-home', 'site-b']) {
+    store.addDevice({ id: site, hostname: site, ip: '192.168.1.77', segment: 'lan', siteId: site, deviceType: 'iot' });
+  }
+  const isolated = () => store.getState().devices.filter((d) => d.status === 'isolated').map((d) => d.id);
+  const { correlatedIncidentId } = store.ingestEvent({
+    sourceIntegrationId: siteId === 'site-b' ? 'gw-b' : 'gw-a',
+    eventType: 'ids.alert', severity: 'high', summary: 'x', payload: { srcIp: '192.168.1.77' },
+  });
+  const { execution } = await store.proposePolicyAction({
+    incidentId: correlatedIncidentId!, policyId: 'pol-iot-quarantine', ttlSeconds: 60,
+  });
+  expect(isolated()).toEqual([siteId]);
+
+  // The device of the other site is isolated for another reason, so this release must not touch it.
+  for (const device of store['state'].devices) if (device.ip === '192.168.1.77') device.status = 'isolated';
+  await store.rollbackExecution(execution.id);
+  expect(isolated()).toEqual([siteId === 'site-b' ? 'site-home' : 'site-b']);
 });
 
 describe('a manual DNS change', () => {
