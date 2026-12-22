@@ -4093,9 +4093,9 @@ export class OpenShieldStore {
   }
 
   private applyLoadDemoScenario(): WorkspaceState {
+    const demo = this.createDemoState();
     this.persistence.clearAllCredentials();
     this.persistence.clearEventsStore();
-    const demo = this.createDemoState();
     demo.context.profile = this.state.context.profile;
     demo.context.simulatedRole = this.state.context.simulatedRole;
     demo.context.activeSiteId = this.state.context.activeSiteId;
@@ -4121,9 +4121,9 @@ export class OpenShieldStore {
   }
 
   private applyResetWorkspace(): WorkspaceState {
+    const clean = this.createInitialState();
     this.persistence.clearAllCredentials();
     this.persistence.clearEventsStore();
-    const clean = this.createInitialState();
     clean.context.profile = this.state.context.profile;
     clean.context.simulatedRole = this.state.context.simulatedRole;
     clean.context.activeSiteId = this.state.context.activeSiteId;
