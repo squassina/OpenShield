@@ -21,6 +21,10 @@ export interface DiscoveredDeviceHint {
   interfaceName?: string;
   segment: NetworkDevice['segment'];
   deviceType: NetworkDevice['deviceType'];
+  /** The router only remembers this device. Its neighbour table does not list it now. */
+  isStored?: boolean;
+  /** Other network cards of the same machine: the router reserves this address and name for them too. */
+  otherMacs?: string[];
 }
 
 export interface ParsedRouterAccessLogEntry {
@@ -663,6 +667,7 @@ export async function syncOpenWrtReadOnly(
 
   // Fetch `ip -4 neigh show` equivalent via ubus file.exec -> fallback file.read(/proc/net/arp)
   let ipNeighRows: Ip4NeighEntry[] = [];
+  let hasNeighTable = false;
   try {
     const execRes = await callUbus(ubusUrl, token, 'file', 'exec', {
       command: 'ip',
@@ -671,6 +676,8 @@ export async function syncOpenWrtReadOnly(
     if (typeof execRes.stdout === 'string' && execRes.stdout.trim()) {
       ipNeighRows = parseIp4NeighText(execRes.stdout);
     }
+    // The table can be empty.
+    hasNeighTable = execRes.code === 0 || ipNeighRows.length > 0;
   } catch {
     // Try /proc/net/arp if file.exec ACL is unavailable
     try {
@@ -679,6 +686,7 @@ export async function syncOpenWrtReadOnly(
       });
       if (typeof arpRes.data === 'string' && arpRes.data.trim()) {
         ipNeighRows = parseIp4NeighText(arpRes.data);
+        hasNeighTable = true;
       }
     } catch {
       // Fallback gracefully to hostHints only
@@ -693,9 +701,8 @@ export async function syncOpenWrtReadOnly(
     defaultVendor: 'Descoberto via OpenWrt (ubus + ip neigh)',
   });
 
-  const knownKeys = new Set(
-    mappedNeighbors.map((d) => `${(d.mac ?? '').toUpperCase()}|${d.ip}`),
-  );
+  const liveByIp = new Map(mappedNeighbors.map((d) => [d.ip, d]));
+  const liveMacs = new Set(mappedNeighbors.map((d) => d.mac));
   discoveredDevices.push(...mappedNeighbors);
 
   // Merge any remaining IPv4 hosts present in luci-rpc.getHostHints if neighbor table was restricted
@@ -704,10 +711,17 @@ export async function syncOpenWrtReadOnly(
     const info = rawInfo as { ipaddrs?: string[]; name?: string };
     const ip = Array.isArray(info.ipaddrs) && info.ipaddrs[0] ? String(info.ipaddrs[0]) : '';
     const macUp = mac.toUpperCase();
-    if (!ip || knownKeys.has(`${macUp}|${ip}`)) continue;
-    knownKeys.add(`${macUp}|${ip}`);
-
+    // A name entry can be an old lease or a reservation, so a live neighbour wins.
+    if (!ip || liveMacs.has(macUp)) continue;
     const hostname = info.name ? String(info.name).trim() : '(sem-nome)';
+    const live = liveByIp.get(ip);
+    if (live) {
+      if (info.name && live.hostname.toLowerCase() === hostname.toLowerCase()) {
+        live.otherMacs = [...(live.otherMacs ?? []), macUp];
+      }
+      continue;
+    }
+
     discoveredDevices.push({
       hostname,
       ip,
@@ -716,6 +730,7 @@ export async function syncOpenWrtReadOnly(
       interfaceName: defaultLanIface,
       segment: inferSegmentFromInterface(defaultLanIface),
       deviceType: inferDeviceTypeFromHint(hostname, defaultLanIface),
+      isStored: hasNeighTable,
     });
   }
 

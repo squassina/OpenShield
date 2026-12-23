@@ -1159,6 +1159,161 @@ describe('a block of a device', () => {
   });
 });
 
+describe('a sync with a real router reply', () => {
+  const LAPTOP = 'AA:BB:CC:00:00:09';
+  const CABLE = 'AA:BB:CC:00:00:0A';
+  const PRINTER = 'AA:BB:CC:00:00:0B';
+  const HOME_IP = '192.168.1.20';
+  const quarantine = (incidentId: string) => ({ incidentId, policyId: 'pol-iot-quarantine', ttlSeconds: 600 });
+  type Router = { live: Array<[ip: string, mac: string]>; names: Array<[mac: string, name: string, ip: string]> };
+
+  function setup() {
+    const gateways = [newGateway(), network.add('openwrt', 'http://192.0.2.2')];
+    const siteB = { ...service('gw-b', 'openwrt-rpcd', 'http://192.0.2.2'), siteId: 'site-b' };
+    const store = startForNewBlock([OPENWRT, siteB]);
+    const state = store['state'];
+    state.incidents = [];
+    state.devices = [];
+    state.routerAccessAttempts = [];
+    const sync = async (index: number, { live, names }: Router) => {
+      vi.setSystemTime(Date.now() + 60_000);
+      gateways[index].override = (_path, _method, body) => {
+        const [, object, method, args] = body?.params ?? [];
+        const reply = (data: unknown) => ({ json: { result: [0, data] } });
+        if (object === 'luci-rpc') {
+          return reply(Object.fromEntries(names.map(([mac, name, ip]) => [mac, { name, ipaddrs: [ip] }])));
+        }
+        if (object === 'file' && method === 'exec' && args.command === 'ip') {
+          const stdout = live.map(([ip, mac]) => `${ip} dev br-lan lladdr ${mac} REACHABLE\n`).join('');
+          return reply({ code: 0, stdout });
+        }
+        return undefined;
+      };
+      await store.syncIntegration(index === 0 ? 'gw-a' : 'gw-b');
+    };
+    const alert = (srcIp: string, sourceIntegrationId = 'gw-a') => {
+      vi.setSystemTime(Date.now() + 1000);
+      return store.ingestEvent({
+        sourceIntegrationId, eventType: 'ids.alert', severity: 'high', summary: 'x', payload: { srcIp },
+      }).correlatedIncidentId!;
+    };
+    const block = async (id: string) => (await store.proposePolicyAction(quarantine(id))).execution;
+    const blocked = () => gateways.map((g) => [...new Set((g.nftRules ?? []).map((rule) => rule.ip))]);
+    const devices = (hostname: string) => state.devices.filter((d) => d.hostname === hostname);
+    const incident = (id: string) => state.incidents.find((i) => i.id === id)!;
+    return { store, state, gateways, sync, alert, block, blocked, devices, incident };
+  }
+
+  it.each(['is there', 'is away'])('does not give a device an old address that another one uses (device %s)', async (where) => {
+    const { sync, alert, block, blocked, devices, incident } = setup();
+    const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP], [PRINTER, 'printer', HOME_IP]];
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+    const id = alert(HOME_IP);
+    await sync(0, { live: [[HOME_IP, PRINTER], ...(where === 'is there' ? [['192.168.1.30', LAPTOP] as [string, string]] : [])], names });
+    // The printer is quiet now, so the router only remembers both.
+    await sync(0, { live: [['192.168.1.99', CABLE]], names });
+    expect(incident(alert(HOME_IP)).deviceHostname).toBe('printer');
+    if (where === 'is there') {
+      await block(id);
+      expect(blocked()).toEqual([['192.168.1.30'], []]);
+    } else {
+      await expect(block(id)).rejects.toThrow('printer');
+      expect(blocked()).toEqual([[], []]);
+    }
+    expect(devices('printer')[0].status).not.toBe('isolated');
+  });
+
+  it('keeps one record for a computer that changes from Wi-Fi to cable', async () => {
+    const { sync, alert, block, blocked, devices } = setup();
+    const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP], [CABLE, 'Laptop', HOME_IP]];
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+    const id = alert(HOME_IP);
+    await sync(0, { live: [[HOME_IP, CABLE]], names });
+    expect(devices('laptop')).toMatchObject([{ mac: CABLE, ip: HOME_IP }]);
+    await block(id);
+    expect(blocked()).toEqual([[HOME_IP], []]);
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+    expect(devices('laptop')).toMatchObject([{ mac: LAPTOP, status: 'isolated' }]);
+  });
+
+  it('still adds a device that the router only remembers', async () => {
+    const { sync, devices } = setup();
+    await sync(0, { live: [], names: [[LAPTOP, 'laptop', HOME_IP]] });
+    expect(devices('laptop')).toMatchObject([{ ip: HOME_IP, siteId: 'site-home' }]);
+  });
+
+  it('moves a device back although the other router remembers it', async () => {
+    const { sync, alert, block, blocked, devices, incident } = setup();
+    const homeNames: Router['names'] = [[LAPTOP, 'laptop', HOME_IP]];
+    const officeNames: Router['names'] = [[LAPTOP, 'laptop', '10.0.0.5']];
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names: homeNames });
+    await sync(0, { live: [], names: homeNames });
+    await sync(1, { live: [['10.0.0.5', LAPTOP]], names: officeNames });
+    for (let i = 0; i < 20; i += 1) await sync(0, { live: [], names: homeNames });
+    expect(devices('laptop')).toMatchObject([{ siteId: 'site-b', ip: '10.0.0.5' }]);
+    const id = alert('10.0.0.5', 'gw-b');
+    for (let i = 0; i < 20; i += 1) {
+      await sync(0, { live: [[HOME_IP, LAPTOP]], names: homeNames });
+      await sync(1, { live: [], names: officeNames });
+    }
+    expect(devices('laptop')).toMatchObject([{ siteId: 'site-home', ip: HOME_IP }]);
+    expect(incident(id).siteId).toBe('site-home');
+    await block(id);
+    expect(blocked()).toEqual([[HOME_IP], []]);
+  });
+
+  it('blocks the same address at two sites, but only once on each gateway', async () => {
+    const { store, sync, alert, block, blocked, devices } = setup();
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] });
+    await sync(1, { live: [[HOME_IP, PRINTER]], names: [[PRINTER, 'printer', HOME_IP]] });
+    const home = alert(HOME_IP);
+    const [first] = await Promise.all([block(home), block(alert(HOME_IP, 'gw-b'))]);
+    expect(blocked()).toEqual([[HOME_IP], [HOME_IP]]);
+    await expect(block(home)).rejects.toEqual(code('BLOCK_OUTSTANDING'));
+
+    await store.rollbackExecution(first.id);
+    expect(blocked()).toEqual([[], [HOME_IP]]);
+    expect([devices('laptop')[0].status, devices('printer')[0].status]).toEqual(['attention', 'isolated']);
+  });
+
+  it('keeps and restores a block when the site of its gateway is corrected', async () => {
+    const { store, state, gateways, sync, alert, block, blocked, devices, incident } = setup();
+    const reply: Router = { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] };
+    await sync(0, reply);
+    const id = alert(HOME_IP);
+    const execution = await block(id);
+    await store.updateIntegrationConfig('gw-a', { siteId: 'site-c' });
+    gateways[0].nftRules = null;
+    await sync(0, reply);
+    expect(blocked()).toEqual([[HOME_IP], []]);
+    expect(incident(id)).toMatchObject({ siteId: 'site-c', status: 'contained' });
+    expect(devices('laptop')).toMatchObject([{ siteId: 'site-c', status: 'isolated' }]);
+
+    await store.rollbackExecution(execution.id);
+    expect(blocked()).toEqual([[], []]);
+    expect(state.devices.some((d) => d.status === 'isolated')).toBe(false);
+  });
+
+  it.each(['incident', 'router attempt'])('blocks an external address after the site of its gateway is corrected (%s)', async (from) => {
+    const { store, state, block, blocked, incident } = setup();
+    const now = new Date().toISOString();
+    state.routerAccessAttempts = [{
+      id: 'try', sourceIntegrationId: 'gw-a', siteId: 'site-home', srcIp: '203.0.113.9', service: 'ssh', attemptsCount: 9,
+      firstSeenAt: now, lastSeenAt: now, severity: 'high', status: 'observed', lastMessage: 'x', sampleLines: [],
+    }];
+    const report = (sourceIntegrationId: string, srcIp: string) => store.ingestEvent({
+      sourceIntegrationId, eventType: 'router.access_attempt', severity: 'high', summary: 'x', payload: { srcIp },
+    }).correlatedIncidentId!;
+    const id = report('gw-a', '203.0.113.9');
+    const other = report('gw-b', '203.0.113.10');
+    await store.updateIntegrationConfig('gw-a', { siteId: 'site-c' });
+    expect([incident(id).siteId, incident(other).siteId]).toEqual(['site-c', 'site-b']);
+    if (from === 'incident') await block(id);
+    else await store.blockRouterAccessAttempt('try', 600);
+    expect(blocked()).toEqual([['203.0.113.9'], []]);
+  });
+});
+
 describe('a manual DNS change', () => {
   const manual: Array<[string, (store: OpenShieldStore, listStatus: 'blocked' | 'allowed') => Promise<unknown>]> = [
     ['add', (store, listStatus) => store.addDnsInsight({ domain: DOMAIN.toUpperCase(), listStatus })],
