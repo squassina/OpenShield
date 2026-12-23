@@ -115,8 +115,10 @@ function minutesAgoIso(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
 }
 
-/** The hex digits of a MAC address, or '' if it is unknown. */
+/** The hex digits of a MAC address, the key of a WireGuard peer, or '' if it is unknown. */
 function macKey(mac: string | undefined): string {
+  const peerKey = (mac ?? '').trim().toUpperCase();
+  if (/^WG:\S+$/.test(peerKey)) return peerKey;
   const digits = (mac ?? '').replace(/[:.\s-]/g, '').toUpperCase();
   return /^[0-9A-F]{12}$/.test(digits) && !/^0+$/.test(digits) ? digits : '';
 }
@@ -143,6 +145,7 @@ export class OpenShieldStore {
       this.state.notificationHistory ??= [];
       this.state.aiUsageHistory ??= [];
       this.state.routerAccessAttempts ??= [];
+      this.fillIncidentSources();
       this.state.context.aiSensitivity ??= { ...DEFAULT_AI_SENSITIVITY };
       this.state.context.periodicSync ??= { ...DEFAULT_PERIODIC_SYNC };
       if (this.state.context.periodicSync.enabled) {
@@ -179,6 +182,20 @@ export class OpenShieldStore {
       }
       this.persistence.saveSnapshot(this.state);
     }
+  }
+
+  /** Older versions saved an attack from another address under the ID of the device, without srcIp. */
+  private fillIncidentSources(): void {
+    if (this.state.incidentSourcesFilled) return;
+    for (const incident of this.state.incidents) {
+      const first = this.state.events.find((e) => e.eventId === incident.eventIds[0]);
+      const source = first?.eventType === 'router.access_attempt' ? first.payload.srcIp : undefined;
+      const device = this.state.devices.find((d) => d.id === incident.deviceId);
+      if (incident.srcIp || !device || typeof source !== 'string' || !source.trim()) continue;
+      const srcIp = canonicalIp(source);
+      if (srcIp !== canonicalIp(device.ip)) incident.srcIp = srcIp;
+    }
+    this.state.incidentSourcesFilled = true;
   }
 
   private recordAggregatedLatencySample(nowIso = new Date().toISOString()): void {
@@ -1416,6 +1433,14 @@ export class OpenShieldStore {
   }
 
   private moveDeviceToSite(device: NetworkDevice, siteId: string, ip: string): void {
+    const siteName = (id: string) => this.state.context.sites.find((s) => s.id === id)?.name ?? id;
+    this.addAudit({
+      eventType: 'device.updated',
+      ...this.currentActor(),
+      targetId: device.id,
+      outcome: 'success',
+      detail: `Dispositivo "${device.hostname}" mudou do site "${siteName(device.siteId)}" (${device.ip}) para "${siteName(siteId)}" (${ip}).`,
+    });
     device.siteId = siteId;
     device.ip = ip;
     // A block at the old site does not contain the device at the new one.
@@ -2517,14 +2542,16 @@ export class OpenShieldStore {
     }
 
     if (patch.hostname !== undefined && patch.hostname.trim()) dev.hostname = patch.hostname.trim();
-    if (patch.ip !== undefined && patch.ip.trim()) dev.ip = patch.ip.trim();
     if (patch.mac !== undefined) dev.mac = patch.mac.trim() || 'Não informado';
     if (patch.vendor !== undefined) dev.vendor = patch.vendor.trim() || 'Configurado manualmente';
     if (patch.interfaceName !== undefined && patch.interfaceName.trim()) dev.interfaceName = patch.interfaceName.trim();
     if (patch.segment !== undefined) dev.segment = patch.segment;
-    if (patch.siteId !== undefined && patch.siteId.trim()) dev.siteId = patch.siteId.trim();
     if (patch.deviceType !== undefined) dev.deviceType = patch.deviceType;
     if (patch.status !== undefined) dev.status = patch.status;
+    const ip = patch.ip?.trim() || dev.ip;
+    const siteId = patch.siteId?.trim() || dev.siteId;
+    if (siteId !== dev.siteId) this.moveDeviceToSite(dev, siteId, ip);
+    dev.ip = ip;
     dev.lastSeenAt = new Date().toISOString();
 
     this.addAudit({
@@ -3450,9 +3477,21 @@ export class OpenShieldStore {
       incident.srcIp ??
       // Incidents saved by older versions have no srcIp.
       (incident.deviceId.startsWith('src-') ? incident.deviceId.slice(4) : undefined) ??
-      (first?.eventType === 'router.access_attempt' ? firstSource : undefined) ??
       (dev?.ip || firstSource);
     return { targetIp: target ? normalizeIpAddress(target) : undefined, targetSegment: dev?.segment };
+  }
+
+  /** A device keeps its last address in its record, even after another device takes that address. */
+  private assertDeviceHoldsIp(incident: Incident, targetIp: string | undefined): void {
+    const device = this.state.devices.find((d) => d.id === incident.deviceId);
+    if (incident.srcIp || !device || !targetIp) return;
+    const ip = canonicalIp(targetIp);
+    const holder = this.state.devices.find((d) => d.siteId === device.siteId && canonicalIp(d.ip) === ip);
+    if (holder && holder !== device) {
+      throw new Error(
+        `Bloqueio não aplicado: o endereço ${targetIp} de "${device.hostname}" agora é usado por "${holder.hostname}". Sincronize o gateway para obter o endereço atual.`,
+      );
+    }
   }
 
   async proposePolicyAction(input: {
@@ -3505,6 +3544,7 @@ export class OpenShieldStore {
         ? this.resolveIncidentTargetDomain(incident)
         : undefined;
     const { targetIp, targetSegment } = this.resolveIncidentTargetIp(incident);
+    if (actionType !== 'dns_block_domain' && actionType !== 'dry_run_only') this.assertDeviceHoldsIp(incident, targetIp);
     const executionId = `act-${crypto.randomUUID().slice(0, 8)}`;
 
     const needsApproval = effectiveLevel === 'L3';
@@ -3569,6 +3609,7 @@ export class OpenShieldStore {
         `Bloqueio não aplicado: o alvo mudou de ${exec.targetIp} para ${currentIp}, e o endereço antigo pode ser de outro dispositivo. Proponha o bloqueio novamente.`,
       );
     }
+    if (inc && isFirewallBlock(exec)) this.assertDeviceHoldsIp(inc, currentIp);
     await this.applyBlock(exec, inc, inc?.siteId, `Aprovado por ${this.currentActor().actor}.`);
 
     this.addAudit({
@@ -4282,6 +4323,7 @@ export class OpenShieldStore {
       events: [],
       dnsInsights: [],
       incidents: [],
+      incidentSourcesFilled: true,
       policies,
       executions: [],
       auditLog: [

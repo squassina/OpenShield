@@ -480,4 +480,6 @@ export interface WorkspaceState {
   notificationHistory?: NotificationDispatchRecord[];
   aiUsageHistory?: AiUsageRecord[];
   routerAccessAttempts?: RouterAccessAttempt[];
+  /** Set once `srcIp` was filled in for the incidents of versions that did not save it. */
+  incidentSourcesFilled?: boolean;
 }

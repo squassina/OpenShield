@@ -380,3 +380,59 @@ it('does not move a device back while its old router still lists it', () => {
   siteB();
   expect(place()).toEqual(['site-b 10.0.0.20']);
 });
+
+it('fills in the source of an attack that an older version saved without it, only once', async () => {
+  const { store, persistence, ingest } = createStore();
+  discover(store, 'site-home', 'laptop', '192.168.1.20', LAPTOP);
+  const { id } = store.getState().devices[0];
+  const attack = ingest('router.access_attempt', { srcIp: '203.0.113.9' }, id).correlatedIncidentId;
+  const own = ingest('router.access_attempt', { srcIp: '192.168.1.20' }).correlatedIncidentId;
+  const state = store.getState();
+  delete state.incidents.find((i) => i.id === attack)!.srcIp;
+  delete state.incidentSourcesFilled;
+  persistence.saveSnapshot(state);
+
+  const sources = (s: OpenShieldStore) =>
+    [attack, own].map((incidentId) => s.getState().incidents.find((i) => i.id === incidentId)?.srcIp);
+  const upgraded = new OpenShieldStore(persistence);
+  expect(sources(upgraded)).toEqual(['203.0.113.9', undefined]);
+
+  // After that, a new address of the device does not turn its own incident into an external attack.
+  discover(upgraded, 'site-home', 'laptop', '192.168.1.99', LAPTOP);
+  persistence.saveSnapshot(upgraded.getState());
+  const restarted = new OpenShieldStore(persistence);
+  expect(sources(restarted)).toEqual(['203.0.113.9', undefined]);
+  const { execution } = await restarted.proposePolicyAction({ incidentId: own!, policyId: 'pol-iot-quarantine' });
+  expect(execution.targetIp).toBe('192.168.1.99');
+});
+
+it.each(['wg-1', undefined])('follows a WireGuard peer to a new address (ID %s)', (id) => {
+  const { store, at } = createTwoSites();
+  const sync = (hostname: string, ip: string, key: string, peerId = id) =>
+    store['upsertDiscoveredDevices']([{ id: peerId, hostname, ip, mac: `WG:${key}`, segment: 'vpn', deviceType: 'mobile' }], 'site-home');
+  sync('peer', '10.8.0.2', 'aBcDeFgHiJkL');
+  sync('peer', '10.8.0.9', 'aBcDeFgHiJkL');
+  const [peer, ...others] = store.getState().devices;
+  expect(others).toEqual([]);
+  expect(peer.ip).toBe('10.8.0.9');
+  expect(at('gw', 'ids.alert', '10.8.0.9').deviceId).toBe(peer.id);
+
+  sync('other', '10.8.0.9', 'zYxWvUtSrQpO', id && 'wg-2');
+  expect(store.getState().devices.map((d) => d.hostname).sort()).toEqual(['other', 'peer']);
+});
+
+it.each(['by hand', 'by discovery'])('moves the incidents of a device and audits the move (%s)', (how) => {
+  const { store, at } = createTwoSites();
+  discover(store, 'site-home', 'laptop', '192.168.1.20', LAPTOP);
+  const own = at('gw', 'ids.alert', '192.168.1.20');
+  store['state'].devices[0].status = 'isolated';
+  if (how === 'by hand') store.updateDevice(own.deviceId, { siteId: 'site-b', ip: '10.0.0.20' });
+  else discover(store, 'site-b', 'laptop', '10.0.0.20', LAPTOP);
+
+  const state = store.getState();
+  expect(state.incidents.find((i) => i.id === own.id)?.siteId).toBe('site-b');
+  expect(state.devices[0]).toMatchObject({ siteId: 'site-b', ip: '10.0.0.20', status: 'attention' });
+  const moves = state.auditLog.filter((e) => e.eventType === 'device.updated' && e.detail.includes('mudou do site'));
+  expect(moves).toHaveLength(1);
+  expect(moves[0].detail).toMatch(/192\.168\.1\.20.*site-b.*10\.0\.0\.20/);
+});

@@ -892,7 +892,10 @@ it.each(['site-home', 'site-b'])('isolates and releases only the device of the b
   expect(isolated()).toEqual([siteId === 'site-b' ? 'site-home' : 'site-b']);
 });
 
-it.each(['site-b', 'site-home'])('does not approve a block for an address that the device left (now in %s)', async (siteId) => {
+it.each([
+  ['site-b', 'ids.alert'], ['site-home', 'ids.alert'],
+  ['site-b', 'router.access_attempt'], ['site-home', 'router.access_attempt'],
+] as const)('does not approve a block for an address that the device left (now in %s, %s)', async (siteId, eventType) => {
   const gateways = [newGateway(), network.add('openwrt', 'http://192.0.2.2')];
   const siteB = { ...service('gw-b', 'openwrt-rpcd', 'http://192.0.2.2'), siteId: 'site-b' };
   const store = startForNewBlock([OPENWRT, siteB], { level: 'L3' });
@@ -903,7 +906,7 @@ it.each(['site-b', 'site-home'])('does not approve a block for an address that t
     );
   discover('site-home', '192.168.1.77');
   const { correlatedIncidentId } = store.ingestEvent({
-    sourceIntegrationId: 'gw-a', eventType: 'ids.alert', severity: 'high', summary: 'x', payload: { srcIp: '192.168.1.77' },
+    sourceIntegrationId: 'gw-a', eventType, severity: 'high', summary: 'x', payload: { srcIp: '192.168.1.77' },
   });
   const request = { incidentId: correlatedIncidentId!, policyId: 'pol-iot-quarantine', ttlSeconds: 60 };
   const { execution } = await store.proposePolicyAction(request);
@@ -940,6 +943,24 @@ it('keeps a device isolated when it returns to the site that blocks it', async (
   store['state'].devices.find((d) => d.hostname === 'laptop')!.listedAt = {};
   discover('site-home', '192.168.1.77');
   expect(laptop()).toMatchObject({ siteId: 'site-home', status: 'isolated' });
+});
+
+it.each(['L2', 'L3'] as const)('does not block a device that took the address of the target (%s)', async (level) => {
+  const gateway = newGateway();
+  const store = startForNewBlock([OPENWRT], { level });
+  const discover = (hostname: string, mac: string) =>
+    store['upsertDiscoveredDevices']([{ hostname, ip: '192.168.1.77', mac, segment: 'lan', deviceType: 'iot' }], 'site-home');
+  discover('phone', 'AA:BB:CC:00:00:07');
+  const { correlatedIncidentId } = store.ingestEvent({
+    sourceIntegrationId: 'gw-a', eventType: 'ids.alert', severity: 'high', summary: 'x', payload: { srcIp: '192.168.1.77' },
+  });
+  const request = { incidentId: correlatedIncidentId!, policyId: 'pol-iot-quarantine', ttlSeconds: 60 };
+  const pending = level === 'L3' ? (await store.proposePolicyAction(request)).execution : undefined;
+  discover('laptop', 'AA:BB:CC:00:00:09');
+
+  if (pending) await expect(store.approveL3Execution(pending.id)).rejects.toThrow('laptop');
+  await expect(store.proposePolicyAction(request)).rejects.toThrow('laptop');
+  expect(gateway.nftRules ?? []).toEqual([]);
 });
 
 describe('a manual DNS change', () => {
