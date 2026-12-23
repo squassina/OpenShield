@@ -89,10 +89,13 @@ export interface NetworkDevice {
   listedAt?: Record<string, string>;
   /** The services whose sync ever listed this device. */
   listedBy?: string[];
-  /** The gateways that listed this device as live in their last sync. */
-  liveOn?: string[];
-  /** The addresses that a router remembers for this device since its site last saw it live, by gateway. */
-  remembered?: Record<string, { siteId: string; ips: string[]; at: string }>;
+  /** When each gateway last listed this device as live. */
+  liveOn?: Record<string, string>;
+  /**
+   * The addresses that a gateway gave for this device without seeing it live, by gateway.
+   * `ips` tells since when the gateway gives each address.
+   */
+  remembered?: Record<string, { siteId: string; at: string; ips: Record<string, string> }>;
   /** The addresses that discovery listed for this device in the last days, by site. */
   addresses?: Array<{ siteId: string; ip: string; firstAt: string; lastAt: string }>;
   riskScore: number;
