@@ -210,4 +210,34 @@ describe('buildNetworkAnomalyAlerts', () => {
     expect(bizAlerts[0].id).toBe('alert-ev-ev-office-1');
     expect(bizAlerts[0].sourceIp).toBe('45.155.205.81');
   });
+
+  it('names the device of the site that raised the alert', () => {
+    const state = createBaseState();
+    state.context.profile = 'business';
+    const camera = state.devices[0];
+    state.devices = [
+      { ...camera, id: 'cam-home', hostname: 'cam-home', ip: '192.168.1.50', siteId: 'site-home' },
+      { ...camera, id: 'cam-office', hostname: 'cam-office', ip: '192.168.1.50', siteId: 'site-office-sp' },
+    ];
+    state.incidents = [];
+    const now = new Date().toISOString();
+    for (const [sourceIntegrationId, siteId, hostname] of [
+      ['home-gw', 'site-home', 'cam-home'],
+      ['office-gw', 'site-office-sp', 'cam-office'],
+    ]) {
+      state.events = [{
+        ...state.events[0], eventId: 'ev', eventType: 'ids.alert', severity: 'high', occurredAt: now,
+        sourceIntegrationId, deviceId: undefined, payload: { srcIp: '192.168.1.50' },
+      }];
+      state.routerAccessAttempts = [];
+      expect(buildNetworkAnomalyAlerts(state).map((a) => a.deviceLabel)).toEqual([hostname]);
+
+      state.events = [];
+      state.routerAccessAttempts = [{
+        id: 'rtr', sourceIntegrationId, siteId, srcIp: '192.168.1.50', service: 'ssh', attemptsCount: 9,
+        firstSeenAt: now, lastSeenAt: now, severity: 'critical', status: 'observed', lastMessage: 'x', sampleLines: [],
+      }];
+      expect(buildNetworkAnomalyAlerts(state).map((a) => a.deviceLabel)).toEqual([hostname]);
+    }
+  });
 });

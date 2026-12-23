@@ -36,6 +36,7 @@ function findMatchingDevice(
   devices: NetworkDevice[],
   deviceId: string | undefined,
   candidateIps: string[],
+  siteId: string | undefined,
 ): NetworkDevice | undefined {
   if (deviceId) {
     const byId = devices.find((d) => d.id === deviceId);
@@ -44,7 +45,7 @@ function findMatchingDevice(
   for (const ip of candidateIps) {
     const clean = normalizeIp(ip);
     if (!clean) continue;
-    const byIp = devices.find((d) => normalizeIp(d.ip) === clean);
+    const byIp = devices.find((d) => (!siteId || d.siteId === siteId) && normalizeIp(d.ip) === clean);
     if (byIp) return byIp;
   }
   return undefined;
@@ -116,7 +117,7 @@ export function buildNetworkAnomalyAlerts(state: WorkspaceState): NetworkAnomaly
     seenRouterKeys.add(`${attempt.sourceIntegrationId}|${cleanSrcIp}`);
 
     const gatewayIntegration = integrationById.get(attempt.sourceIntegrationId);
-    const matchingDevice = findMatchingDevice(scopedDevices, undefined, [cleanSrcIp]);
+    const matchingDevice = findMatchingDevice(scopedDevices, undefined, [cleanSrcIp], attempt.siteId);
     const linkedIncident = findLinkedIncident(
       scopedIncidents,
       undefined,
@@ -175,7 +176,8 @@ export function buildNetworkAnomalyAlerts(state: WorkspaceState): NetworkAnomaly
       .map(normalizeIp)
       .filter(Boolean);
 
-    const matchedDevice = findMatchingDevice(scopedDevices, ev.deviceId, candidateIps);
+    const sourceSiteId = integrationById.get(ev.sourceIntegrationId)?.siteId;
+    const matchedDevice = findMatchingDevice(scopedDevices, ev.deviceId, candidateIps, sourceSiteId);
     const sourceIp = candidateIps[0] ?? normalizeIp(matchedDevice?.ip) ?? '—';
 
     if (
