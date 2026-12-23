@@ -1267,19 +1267,20 @@ export class OpenShieldStore {
       if (attempt.sourceIntegrationId === adapter.id && attempt.siteId === oldSiteId) attempt.siteId = siteId;
     }
     // Another router does not have the devices of the old one.
-    if (isOtherRouter || !['openwrt-rpcd', 'wireguard-vpn', 'opnsense-api'].includes(adapter.kind)) return;
-    // The devices belong to the services that list them. OPNsense lists none, so it only counts without OpenWrt.
-    const ownerKinds = ['openwrt-rpcd', 'wireguard-vpn', ...(adapter.kind === 'openwrt-rpcd' ? [] : ['opnsense-api'])];
-    const hasOtherOwner = this.state.integrations.some(
-      (i) => i.siteId === oldSiteId && i.mode === 'live' && ownerKinds.includes(i.kind),
-    );
-    // Then each device follows when this service sees it live.
-    if (hasOtherOwner) return;
-    const rename = <T>(bySite: Record<string, T> | undefined) =>
-      bySite && Object.fromEntries(Object.entries(bySite).map(([id, value]) => [id === oldSiteId ? siteId : id, value]));
+    if (isOtherRouter) return;
     for (const device of this.state.devices) {
-      device.listedAt = rename(device.listedAt);
-      for (const entry of Object.values(device.remembered ?? {})) if (entry.siteId === oldSiteId) entry.siteId = siteId;
+      const entry = device.remembered?.[adapter.id];
+      if (entry) entry.siteId = siteId;
+      // A device stays if this service never listed it, or if another one at the old site did.
+      const others = this.state.integrations.filter((i) => i.siteId === oldSiteId && i.mode === 'live');
+      if (!device.listedBy?.includes(adapter.id) || others.some((i) => device.listedBy?.includes(i.id))) {
+        if (device.siteId === oldSiteId) device.liveOn = device.liveOn?.filter((id) => id !== adapter.id);
+        continue;
+      }
+      if (device.listedAt?.[oldSiteId]) {
+        const { [oldSiteId]: listedAt, ...rest } = device.listedAt;
+        device.listedAt = { ...rest, [siteId]: listedAt };
+      }
       device.addresses = device.addresses?.map((a) => (a.siteId === oldSiteId ? { ...a, siteId } : a));
       if (device.siteId !== oldSiteId) continue;
       device.siteId = siteId;
@@ -1565,6 +1566,15 @@ export class OpenShieldStore {
       .map((a) => canonicalIp(a.ip));
   }
 
+  /** Tells if a stale row has an address that the device had before its last live listing. */
+  private isOldAddress(device: NetworkDevice, siteId: string, ip: string): boolean {
+    const liveAt = device.listedAt?.[siteId];
+    if (!liveAt || device.ip === ip) return false;
+    const isLiveElsewhere = device.liveOn?.length && Date.now() - Date.parse(liveAt) < this.recentListingMs();
+    const wasKnown = device.addresses?.some((a) => a.siteId === siteId && a.ip === ip && a.firstAt <= liveAt);
+    return Boolean(isLiveElsewhere || wasKnown);
+  }
+
   private upsertDiscoveredDevices(hints: DiscoveredDeviceHint[], siteId: string, gatewayId?: string): number {
     let addedOrUpdated = 0;
     const nowIso = new Date().toISOString();
@@ -1591,7 +1601,9 @@ export class OpenShieldStore {
           (d) => d.siteId === siteId && d.ip === hint.ip && (!hintMac || !macKey(d.mac) || macKey(d.mac) === hintMac),
         );
 
+      let isNewHolder = isLive;
       if (existing) {
+        if (gatewayId) existing.listedBy = [...new Set([...(existing.listedBy ?? []), gatewayId])];
         const isElsewhere = existing.siteId !== siteId && hintMac !== '' && macKey(existing.mac) === hintMac;
         const hasMoved = isElsewhere && this.hasMovedToSite(existing, siteId);
         if (remembered) existing.remembered = { ...existing.remembered, [gatewayId ?? siteId]: remembered };
@@ -1612,7 +1624,9 @@ export class OpenShieldStore {
           existing.mac = validHintMac;
         }
         // A remembered address may belong to another machine by now.
-        if (hint.ip && hintMac && macKey(existing.mac) === hintMac && !(remembered && existing.ip)) {
+        const isOldAddress = existing.ip && (remembered || (hint.isStale && this.isOldAddress(existing, siteId, hint.ip)));
+        if (hint.ip && hintMac && macKey(existing.mac) === hintMac && !isOldAddress) {
+          isNewHolder ||= existing.ip !== hint.ip;
           existing.ip = hint.ip;
         }
         if (
@@ -1624,10 +1638,11 @@ export class OpenShieldStore {
         ) {
           existing.hostname = hint.hostname;
         }
-        if (hint.interfaceName) {
+        // A name entry does not tell the interface.
+        if (hint.interfaceName && !remembered) {
           existing.interfaceName = hint.interfaceName;
         }
-        if (hint.segment) {
+        if (hint.segment && !remembered) {
           existing.segment = hint.segment;
         }
         if (
@@ -1639,6 +1654,7 @@ export class OpenShieldStore {
         }
         addedOrUpdated += 1;
       } else {
+        isNewHolder = !remembered;
         const cleanId =
           hint.id?.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-') ||
           `dev-${hint.hostname.toLowerCase().replace(/[^a-z0-9]/g, '-').slice(0, 18)}-${crypto.randomUUID().slice(0, 4)}`;
@@ -1649,6 +1665,7 @@ export class OpenShieldStore {
           mac: validHintMac || 'Não informado',
           listedAt: isLive ? { [siteId]: nowIso } : {},
           liveOn: isLive && gatewayId ? [gatewayId] : [],
+          listedBy: gatewayId ? [gatewayId] : [],
           remembered: remembered ? { [gatewayId ?? siteId]: remembered } : {},
           addresses: hint.ip && !remembered ? [{ siteId, ip: hint.ip, firstAt: nowIso, lastAt: nowIso }] : [],
           vendor: hint.vendor || 'Descoberto via Rede',
@@ -1665,8 +1682,10 @@ export class OpenShieldStore {
         addedOrUpdated += 1;
       }
       // Lookups by address use the first match, so the current holder goes before a device that had it earlier.
-      const holder = hintMac && !remembered ? this.state.devices.find((d) => d.siteId === siteId && macKey(d.mac) === hintMac) : undefined;
-      if (holder && this.state.devices.find((d) => d.siteId === siteId && d.ip === holder.ip) !== holder) {
+      const holder = hintMac && isNewHolder ? this.state.devices.find((d) => d.siteId === siteId && macKey(d.mac) === hintMac) : undefined;
+      const first = holder && this.state.devices.find((d) => d.siteId === siteId && d.ip === holder.ip);
+      // A stale row does not take an address from a device that another gateway lists as live.
+      if (holder && first !== holder && (isLive || !first?.liveOn?.length)) {
         this.state.devices = [holder, ...this.state.devices.filter((d) => d !== holder)];
       }
     }

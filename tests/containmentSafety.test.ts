@@ -1165,7 +1165,7 @@ describe('a sync with a real router reply', () => {
   const PRINTER = 'AA:BB:CC:00:00:0B';
   const HOME_IP = '192.168.1.20';
   const quarantine = (incidentId: string) => ({ incidentId, policyId: 'pol-iot-quarantine', ttlSeconds: 600 });
-  type Router = { live: Array<[ip: string, mac: string, state?: string]>; names: Array<[mac: string, name: string, ip: string]> };
+  type Router = { live: Array<[ip: string, mac: string, state?: string, dev?: string]>; names: Array<[mac: string, name: string, ip: string]> };
 
   function setup() {
     const gateways = [newGateway(), network.add('openwrt', 'http://192.0.2.2')];
@@ -1184,7 +1184,7 @@ describe('a sync with a real router reply', () => {
           return reply(Object.fromEntries(names.map(([mac, name, ip]) => [mac, { name, ipaddrs: [ip] }])));
         }
         if (object === 'file' && method === 'exec' && args.command === 'ip') {
-          const stdout = live.map(([ip, mac, state = 'REACHABLE']) => `${ip} dev br-lan lladdr ${mac} ${state}\n`).join('');
+          const stdout = live.map(([ip, mac, state = 'REACHABLE', dev = 'br-lan']) => `${ip} dev ${dev} lladdr ${mac} ${state}\n`).join('');
           return reply({ code: 0, stdout });
         }
         return undefined;
@@ -1371,6 +1371,95 @@ describe('a sync with a real router reply', () => {
       expect(devices('laptop')).toMatchObject([{ status: 'attention' }]);
     },
   );
+
+  it.each([
+    ['never synced', false, 'open'], ['synced at the wrong site', true, 'open'], ['has an active block', false, 'blocked'],
+  ] as const)('keeps devices that a corrected gateway never listed (it %s)', async (_name, hasSynced, when) => {
+    const { store, state, sync, alert, block, blocked, devices, incident } = setup();
+    const opnsense = network.add('opnsense', 'http://192.0.2.3');
+    state.integrations.push({ ...service('opn', 'opnsense-api', 'http://192.0.2.3'), siteId: 'site-home' });
+    store['persistence'].setServiceCredential('opn', 'user', 'secret');
+    // The OpenWrt starts at its right site for the active block, so that only OPNsense has the rule.
+    if (when === 'open') state.integrations[1].siteId = 'site-home';
+    state.integrations.shift();
+    store['upsertDiscoveredDevices'](
+      [{ hostname: 'camera', ip: HOME_IP, mac: PRINTER, segment: 'IoT', deviceType: 'iot' }], 'site-home',
+    );
+    const id = alert(HOME_IP, 'opn');
+    if (when === 'blocked') {
+      await block(id);
+      await store.updateIntegrationConfig('gw-b', { siteId: 'site-home' });
+    }
+    if (hasSynced) await sync(1, { live: [['192.168.1.55', LAPTOP]], names: [[LAPTOP, 'office-pc', '192.168.1.55']] });
+    await store.updateIntegrationConfig('gw-b', { siteId: 'site-b' });
+
+    expect(devices('camera')).toMatchObject([{ siteId: 'site-home', status: when === 'blocked' ? 'isolated' : 'attention' }]);
+    if (hasSynced) expect(devices('office-pc')).toMatchObject([{ siteId: 'site-b' }]);
+    if (when === 'open') await block(id);
+    expect(incident(id)).toMatchObject({ siteId: 'site-home', status: 'contained' });
+    expect(blocked()).toEqual([[], []]);
+    expect([...opnsense.alias]).toEqual([HOME_IP]);
+  });
+
+  it('keeps a device that another gateway of the old site also listed', async () => {
+    const { store, state, sync, devices } = setup();
+    state.integrations[1].siteId = 'site-home';
+    const reply: Router = { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] };
+    await sync(0, reply);
+    await sync(1, reply);
+    await store.updateIntegrationConfig('gw-b', { siteId: 'site-c' });
+    expect(devices('laptop')).toMatchObject([{ siteId: 'site-home' }]);
+  });
+
+  it('keeps the interface and segment of an idle device', async () => {
+    const { sync, devices } = setup();
+    const names: Router['names'] = [[LAPTOP, 'camera', HOME_IP]];
+    await sync(0, { live: [[HOME_IP, LAPTOP, 'REACHABLE', 'br-iot']], names });
+    const { interfaceName, segment } = devices('camera')[0];
+    expect(interfaceName).toBe('br-iot');
+    for (const live of [[[HOME_IP, LAPTOP, 'STALE', 'br-iot']], []] as Array<Router['live']>) {
+      await sync(0, { live, names });
+      expect(devices('camera')).toMatchObject([{ interfaceName, segment }]);
+    }
+  });
+
+  it.each(['moved', 'left'])('does not give an old address back from a stale row of a second gateway (device %s)', async (how) => {
+    const { state, sync, alert, block, blocked, incident } = setup();
+    state.integrations[1].siteId = 'site-home';
+    const old: Router = { live: [[HOME_IP, LAPTOP, 'STALE']], names: [] };
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] });
+    const id = alert(HOME_IP);
+    await sync(1, old);
+    const moved: Router['live'] = how === 'moved' ? [['192.168.1.30', LAPTOP]] : [];
+    await sync(0, { live: [...moved, [HOME_IP, PRINTER]], names: [[PRINTER, 'printer', HOME_IP]] });
+    await sync(1, old);
+    expect(incident(alert(HOME_IP)).deviceHostname).toBe('printer');
+    if (how === 'left') await expect(block(id)).rejects.toThrow('printer');
+    else await block(id).catch(() => undefined);
+    expect(blocked().flat()).not.toContain(HOME_IP);
+  });
+
+  it.each(['first', 'last'])('keeps the last live address when both rows are stale (new row %s)', async (order) => {
+    const { sync, alert, block, blocked, devices } = setup();
+    const names: Router['names'] = [[LAPTOP, 'laptop', '192.168.1.30']];
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] });
+    await sync(0, { live: [['192.168.1.30', LAPTOP], [HOME_IP, LAPTOP, 'STALE']], names });
+    const id = alert('192.168.1.30');
+    const rows: Router['live'] = [['192.168.1.30', LAPTOP, 'STALE'], [HOME_IP, LAPTOP, 'STALE']];
+    // Longer than a live listing counts as recent.
+    for (let i = 0; i < 20; i += 1) await sync(0, { live: order === 'first' ? rows : [...rows].reverse(), names });
+    expect(devices('laptop')).toMatchObject([{ ip: '192.168.1.30' }]);
+    await block(id);
+    expect(blocked()).toEqual([['192.168.1.30'], []]);
+  });
+
+  it('takes a new address that the router only lists as stale', async () => {
+    const { sync, devices } = setup();
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] });
+    const rows: Router['live'] = [['192.168.1.30', LAPTOP, 'STALE'], [HOME_IP, LAPTOP, 'STALE']];
+    for (let i = 0; i < 2; i += 1) await sync(0, { live: rows, names: [[LAPTOP, 'laptop', '192.168.1.30']] });
+    expect(devices('laptop')).toMatchObject([{ ip: '192.168.1.30' }]);
+  });
 
   it('does not move the devices when the gateway is replaced by another router', async () => {
     const { store, sync, devices } = setup();
