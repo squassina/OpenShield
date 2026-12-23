@@ -172,7 +172,9 @@ export function mapOpenWrtNeighbors(input: {
   const seen = new Set<string>();
   const devices: DiscoveredDeviceHint[] = [];
 
-  for (const row of input.ipNeighRows) {
+  // The last row of a device sets its address, so live rows go after stale ones.
+  const rows = [...input.ipNeighRows].sort((a, b) => Number(b.isStale ?? false) - Number(a.isStale ?? false));
+  for (const row of rows) {
     const mac = row.mac.trim().toUpperCase();
     const ip = row.ip.trim();
     const dev = row.dev.trim();
