@@ -1308,6 +1308,77 @@ describe('a sync with a real router reply', () => {
     expect(devices('laptop')).toMatchObject([{ siteId: 'site-home' }]);
   });
 
+  it.each(['first', 'last'])('keeps the live address of a device that has a stale row (live row %s)', async (order) => {
+    const { sync, alert, block, blocked, devices } = setup();
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] });
+    const id = alert(HOME_IP);
+    const rows: Router['live'] = [['192.168.1.30', LAPTOP], [HOME_IP, LAPTOP, 'STALE']];
+    await sync(0, { live: order === 'first' ? rows : rows.reverse(), names: [[LAPTOP, 'laptop', '192.168.1.30']] });
+    expect(devices('laptop')).toMatchObject([{ ip: '192.168.1.30' }]);
+    // Two machines behind a repeater look the same, so only a new alert tells which address to block.
+    await expect(block(id)).rejects.toThrow('vários endereços');
+    await block(alert('192.168.1.30'));
+    expect(blocked()).toEqual([['192.168.1.30'], []]);
+  });
+
+  it.each([
+    ['another device', [[PRINTER, 'printer', HOME_IP]]],
+    ['its old address', [[LAPTOP, 'laptop', '192.168.1.99']]],
+  ] as Array<[string, Router['names']]>)('ignores an old name entry on a second gateway (%s)', async (_name, oldNames) => {
+    const { state, sync, alert, block, blocked } = setup();
+    state.integrations[1].siteId = 'site-home';
+    const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP]];
+    for (let i = 0; i < 3; i += 1) {
+      await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+      await sync(1, { live: [], names: oldNames });
+    }
+    const id = alert(HOME_IP);
+    // Once the first gateway does not see the device either, the entry counts.
+    await sync(0, { live: [], names: [] });
+    await sync(1, { live: [], names: oldNames });
+    await expect(block(id)).rejects.toThrow('não confirma');
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+    await sync(1, { live: [], names: oldNames });
+    await block(id);
+    expect(blocked()).toEqual([[HOME_IP], [HOME_IP]]);
+  });
+
+  it.each([[0, 1], [1, 0]])('keeps a conflict that only one gateway of the site reports (order %i, %i)', async (...order) => {
+    const { state, sync, alert, block, blocked } = setup();
+    state.integrations[1].siteId = 'site-home';
+    const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP]];
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+    const id = alert(HOME_IP);
+    // The laptop is quiet, and only one gateway knows its new address.
+    const replies: Router[] = [{ live: [], names: [[LAPTOP, 'laptop', '192.168.1.30']] }, { live: [], names }];
+    for (const index of order) await sync(index, replies[index]);
+    await expect(block(id)).rejects.toThrow('não confirma');
+    expect(blocked()).toEqual([[], []]);
+  });
+
+  it.each(['nginx-proxy-manager', 'opnsense-api', 'openwrt-rpcd'] as const)(
+    'moves the devices of a corrected gateway although a %s that lists none stays',
+    async (kind) => {
+      const { store, state, sync, alert, block, blocked, devices } = setup();
+      const mode = kind === 'opnsense-api' ? 'live' : 'mock';
+      await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] });
+      const execution = await block(alert(HOME_IP));
+      state.integrations.push({ ...service('other', kind, 'http://192.0.2.7'), domain: 'gateway', mode, siteId: 'site-home' });
+      await store.updateIntegrationConfig('gw-a', { siteId: 'site-c' });
+      expect(devices('laptop')).toMatchObject([{ siteId: 'site-c', status: 'isolated' }]);
+      await store.rollbackExecution(execution.id);
+      expect(blocked()).toEqual([[], []]);
+      expect(devices('laptop')).toMatchObject([{ status: 'attention' }]);
+    },
+  );
+
+  it('does not move the devices when the gateway is replaced by another router', async () => {
+    const { store, sync, devices } = setup();
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] });
+    await store.updateIntegrationConfig('gw-a', { siteId: 'site-c', liveEndpointUrl: 'http://192.0.2.9/ubus' });
+    expect(devices('laptop')).toMatchObject([{ siteId: 'site-home' }]);
+  });
+
   it('still adds a device that the router only remembers', async () => {
     const { sync, devices } = setup();
     await sync(0, { live: [], names: [[LAPTOP, 'laptop', HOME_IP]] });

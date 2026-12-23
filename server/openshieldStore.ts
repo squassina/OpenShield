@@ -1247,7 +1247,7 @@ export class OpenShieldStore {
   }
 
   /** What the service saw or blocked at its old site belongs to the new one. */
-  private setServiceSite(adapter: IntegrationAdapter, siteId: string): void {
+  private setServiceSite(adapter: IntegrationAdapter, siteId: string, isOtherRouter: boolean): void {
     const oldSiteId = adapter.siteId;
     if (siteId === oldSiteId) return;
     const isAtOldSite = (id: string) => this.state.integrations.find((i) => i.id === id)?.siteId === oldSiteId;
@@ -1266,16 +1266,26 @@ export class OpenShieldStore {
     for (const attempt of this.state.routerAccessAttempts ?? []) {
       if (attempt.sourceIntegrationId === adapter.id && attempt.siteId === oldSiteId) attempt.siteId = siteId;
     }
-    const listsDevices = (i: IntegrationAdapter) => i.domain === 'gateway' || i.kind === 'wireguard-vpn';
-    // With another gateway at the old site, each device follows when this one sees it live.
-    if (!listsDevices(adapter) || this.state.integrations.some((i) => listsDevices(i) && i.siteId === oldSiteId)) return;
+    // Another router does not have the devices of the old one.
+    if (isOtherRouter || !['openwrt-rpcd', 'wireguard-vpn', 'opnsense-api'].includes(adapter.kind)) return;
+    // The devices belong to the services that list them. OPNsense lists none, so it only counts without OpenWrt.
+    const ownerKinds = ['openwrt-rpcd', 'wireguard-vpn', ...(adapter.kind === 'openwrt-rpcd' ? [] : ['opnsense-api'])];
+    const hasOtherOwner = this.state.integrations.some(
+      (i) => i.siteId === oldSiteId && i.mode === 'live' && ownerKinds.includes(i.kind),
+    );
+    // Then each device follows when this service sees it live.
+    if (hasOtherOwner) return;
     const rename = <T>(bySite: Record<string, T> | undefined) =>
       bySite && Object.fromEntries(Object.entries(bySite).map(([id, value]) => [id === oldSiteId ? siteId : id, value]));
     for (const device of this.state.devices) {
       device.listedAt = rename(device.listedAt);
-      device.remembered = rename(device.remembered);
+      for (const entry of Object.values(device.remembered ?? {})) if (entry.siteId === oldSiteId) entry.siteId = siteId;
       device.addresses = device.addresses?.map((a) => (a.siteId === oldSiteId ? { ...a, siteId } : a));
-      if (device.siteId === oldSiteId) device.siteId = siteId;
+      if (device.siteId !== oldSiteId) continue;
+      device.siteId = siteId;
+      // A block that another gateway shares stays at the old site.
+      const isBlocked = this.listOutstandingBlocks({ ip: device.ip }).some((e) => this.isBlockTarget(e, device));
+      if (device.status === 'isolated' && !isBlocked) device.status = 'attention';
     }
     for (const incident of this.state.incidents) {
       if (incident.siteId === oldSiteId && incident.status !== 'resolved') this.followDevice(incident);
@@ -1305,7 +1315,7 @@ export class OpenShieldStore {
     }
     const moved = patch.liveEndpointUrl !== undefined && this.setServiceUrl(adapter, patch.liveEndpointUrl.trim());
     if (patch.siteId !== undefined && patch.siteId.trim()) {
-      this.setServiceSite(adapter, patch.siteId.trim());
+      this.setServiceSite(adapter, patch.siteId.trim(), moved);
     }
     if (patch.mode !== undefined) adapter.mode = patch.mode;
     if (patch.modelName !== undefined) {
@@ -1482,10 +1492,15 @@ export class OpenShieldStore {
    * site, or when its own site no longer lists it.
    */
   private hasMovedToSite(device: NetworkDevice, siteId: string): boolean {
-    const intervalSeconds = this.state.context.periodicSync?.intervalSeconds || 60;
-    const recentMs = Math.max(15 * 60, 3 * intervalSeconds) * 1000;
-    const isListed = (site: string) => Date.now() - (Date.parse(device.listedAt?.[site] ?? '') || 0) < recentMs;
+    const isListed = (site: string) =>
+      Date.now() - (Date.parse(device.listedAt?.[site] ?? '') || 0) < this.recentListingMs();
     return !isListed(siteId) || !isListed(device.siteId);
+  }
+
+  /** How long a live listing counts as recent. */
+  private recentListingMs(): number {
+    const intervalSeconds = this.state.context.periodicSync?.intervalSeconds || 60;
+    return Math.max(15 * 60, 3 * intervalSeconds) * 1000;
   }
 
   private moveDeviceToSite(device: NetworkDevice, siteId: string, ip: string): void {
@@ -1550,12 +1565,15 @@ export class OpenShieldStore {
       .map((a) => canonicalIp(a.ip));
   }
 
-  private upsertDiscoveredDevices(hints: DiscoveredDeviceHint[], siteId: string): number {
+  private upsertDiscoveredDevices(hints: DiscoveredDeviceHint[], siteId: string, gatewayId?: string): number {
     let addedOrUpdated = 0;
     const nowIso = new Date().toISOString();
+    if (gatewayId) {
+      for (const device of this.state.devices) device.liveOn = device.liveOn?.filter((id) => id !== gatewayId);
+    }
 
     for (const hint of hints) {
-      const remembered = hint.rememberedIps && { ips: hint.rememberedIps.map(canonicalIp), at: nowIso };
+      const remembered = hint.rememberedIps && { siteId, ips: hint.rememberedIps.map(canonicalIp), at: nowIso };
       const isLive = !remembered && !hint.isStale;
       const hintMacUp = hint.mac?.trim().toUpperCase();
       const validHintMac =
@@ -1576,10 +1594,13 @@ export class OpenShieldStore {
       if (existing) {
         const isElsewhere = existing.siteId !== siteId && hintMac !== '' && macKey(existing.mac) === hintMac;
         const hasMoved = isElsewhere && this.hasMovedToSite(existing, siteId);
-        if (remembered) existing.remembered = { ...existing.remembered, [siteId]: remembered };
+        if (remembered) existing.remembered = { ...existing.remembered, [gatewayId ?? siteId]: remembered };
         if (isLive) {
           existing.listedAt = { ...existing.listedAt, [siteId]: nowIso };
-          delete existing.remembered?.[siteId];
+          existing.remembered = Object.fromEntries(
+            Object.entries(existing.remembered ?? {}).filter(([, entry]) => entry.siteId !== siteId),
+          );
+          if (gatewayId) existing.liveOn = [...new Set([...(existing.liveOn ?? []), gatewayId])];
         }
         if (isElsewhere && !(isLive && hasMoved)) continue;
         if (hasMoved) this.moveDeviceToSite(existing, siteId, hint.ip);
@@ -1627,7 +1648,8 @@ export class OpenShieldStore {
           ip: hint.ip,
           mac: validHintMac || 'Não informado',
           listedAt: isLive ? { [siteId]: nowIso } : {},
-          remembered: remembered ? { [siteId]: remembered } : {},
+          liveOn: isLive && gatewayId ? [gatewayId] : [],
+          remembered: remembered ? { [gatewayId ?? siteId]: remembered } : {},
           addresses: hint.ip && !remembered ? [{ siteId, ip: hint.ip, firstAt: nowIso, lastAt: nowIso }] : [],
           vendor: hint.vendor || 'Descoberto via Rede',
           interfaceName: hint.interfaceName || 'br-lan',
@@ -2047,7 +2069,7 @@ export class OpenShieldStore {
         secret: cred?.secret,
       });
       adapter.boardInfo = owrt.boardInfo;
-      discovered = this.upsertDiscoveredDevices(owrt.discoveredDevices, adapter.siteId);
+      discovered = this.upsertDiscoveredDevices(owrt.discoveredDevices, adapter.siteId, adapter.id);
       for (const ev of owrt.events) {
         const res = this.ingestEvent(ev, { skipNotify: true });
         if (res.status === 'accepted') ingested += 1;
@@ -2654,6 +2676,7 @@ export class OpenShieldStore {
     if (ip !== dev.ip) {
       dev.addresses = undefined;
       dev.remembered = undefined;
+      dev.liveOn = undefined;
     }
     dev.ip = ip;
     dev.lastSeenAt = new Date().toISOString();
@@ -3614,13 +3637,17 @@ export class OpenShieldStore {
       );
     }
     // The address may have changed since the router last saw the device live.
-    const own = device?.remembered?.[siteId];
     const seenAt = device?.listedAt?.[siteId] ?? '';
-    const claimant = this.state.devices.find((d) => {
-      const claim = d !== device ? d.remembered?.[siteId] : undefined;
-      return claim && claim.ips.some((value) => value === ip) && claim.at > seenAt;
-    });
-    if (claimant || (device && own && !own.ips.some((value) => value === canonicalIp(device.ip)))) {
+    // While one gateway lists the device as live, an old entry on another gateway of the site proves nothing.
+    const isNewer = (at: string) =>
+      at > seenAt &&
+      !(device?.liveOn?.length && seenAt && Date.parse(at) - Date.parse(seenAt) < this.recentListingMs());
+    const rememberedAs = (d: NetworkDevice, address: string) =>
+      Object.values(d.remembered ?? {})
+        .filter((entry) => entry.siteId === siteId && isNewer(entry.at))
+        .map((entry) => entry.ips.some((value) => value === address));
+    const claimant = this.state.devices.find((d) => d !== device && rememberedAs(d, ip).some((isMatch) => isMatch));
+    if (claimant || (device && rememberedAs(device, canonicalIp(device.ip)).some((isMatch) => !isMatch))) {
       throw new Error(
         `Bloqueio não aplicado: o roteador não confirma que ${targetIp} ainda é de "${device?.hostname ?? incident.deviceHostname}"${claimant ? `, porque também o associa a "${claimant.hostname}"` : ''}. Sincronize o gateway quando o dispositivo estiver ativo na rede.`,
       );
