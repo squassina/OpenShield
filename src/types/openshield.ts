@@ -87,6 +87,8 @@ export interface NetworkDevice {
   siteId: string;
   /** When discovery at each site last listed this device. */
   listedAt?: Record<string, string>;
+  /** The addresses that a router remembers for this device since it last saw it live, by site. */
+  remembered?: Record<string, { ips: string[]; at: string }>;
   /** The addresses that discovery listed for this device in the last days, by site. */
   addresses?: Array<{ siteId: string; ip: string; firstAt: string; lastAt: string }>;
   riskScore: number;
