@@ -1021,10 +1021,56 @@ describe('a block of a device', () => {
       ['192.168.1.21', '192.168.1.20'].map((ip) => ({ hostname: 'tv', ip, mac: LAPTOP, segment: 'lan', deviceType: 'iot' as const })),
       'site-home',
     );
-    // The record has only the last address, so this event does not name the device by itself.
     const id = alert('ids.alert', '192.168.1.20');
+    // An incident from an older version, whose event is no longer in the recent list.
+    delete store['state'].incidents[0].lastSourceIp;
     store['state'].events = [];
     await expect(store.proposePolicyAction(quarantine(id))).rejects.toThrow('192.168.1.21');
+    expect(blocked()).toEqual([[], []]);
+  });
+
+  it('works for a device with several addresses after the events are gone', async () => {
+    const { store, state, discover, alert, blocked } = setup();
+    for (const ip of ['192.168.1.20', '192.168.1.21', '192.168.1.20']) discover('nas', LAPTOP, ip);
+    const id = alert('ids.alert', '192.168.1.20');
+    state.events = [];
+    await store.proposePolicyAction(quarantine(id));
+    expect(blocked()).toEqual([['192.168.1.20'], []]);
+  });
+
+  it('uses the last alert while the router still lists the old address', async () => {
+    const { store, discover, alert, blocked } = setup();
+    discover('tv', LAPTOP, '192.168.1.20');
+    const id = alert('ids.alert', '192.168.1.20');
+    for (const ip of ['192.168.1.30', '192.168.1.20', '192.168.1.30']) discover('tv', LAPTOP, ip);
+    await expect(store.proposePolicyAction(quarantine(id))).rejects.toThrow('192.168.1.20');
+    expect(alert('ids.alert', '192.168.1.30')).toBe(id);
+    // The last alert came from .30, so .20 is refused again.
+    discover('tv', LAPTOP, '192.168.1.20');
+    await expect(store.proposePolicyAction(quarantine(id))).rejects.toThrow('192.168.1.30');
+    discover('tv', LAPTOP, '192.168.1.30');
+    await store.proposePolicyAction(quarantine(id));
+    expect(blocked()).toEqual([['192.168.1.30'], []]);
+  });
+
+  it.each(['incident', 'router attempt'])('works after the device is removed and discovered again (%s)', async (from) => {
+    const { store, discover, alert, blocked, device } = setup();
+    discover('laptop', LAPTOP, '192.168.1.20');
+    const id = alert('router.access_attempt', '192.168.1.20');
+    store.removeDevice(device('laptop').id);
+    discover('laptop', LAPTOP, '192.168.1.20');
+    if (from === 'incident') await store.proposePolicyAction(quarantine(id));
+    else await store.blockRouterAccessAttempt('try', 600);
+    expect(blocked()).toEqual([['192.168.1.20'], []]);
+  });
+
+  it('is refused if the device is discovered again with another address', async () => {
+    const { store, discover, alert, blocked, device } = setup();
+    discover('laptop', LAPTOP, '192.168.1.20');
+    const id = alert('ids.alert', '192.168.1.20');
+    store.removeDevice(device('laptop').id);
+    discover('laptop', LAPTOP, '192.168.1.21');
+    await expect(store.proposePolicyAction(quarantine(id))).rejects.toThrow('novo alerta');
     expect(blocked()).toEqual([[], []]);
   });
 

@@ -69,6 +69,11 @@ export function correlateEventIntoIncidents(
   // A block goes to the gateways of this site. An external source is blocked where it was seen.
   const siteId = srcIp ? sourceSiteId : (matchedDevice?.siteId ?? sourceSiteId);
 
+  const lastSourceIp = matchedDevice && !srcIp ? sourceIp || clientIp || undefined : undefined;
+  const isDeviceAddress = [matchedDevice?.ip, ...(matchedDevice?.addresses ?? []).map((a) => a.ip)].some(
+    (ip) => ip && canonicalIp(ip) === lastSourceIp,
+  );
+
   const existing = incidents.find(
     (inc) =>
       (inc.status === 'open' || inc.status === 'investigating') &&
@@ -83,6 +88,7 @@ export function correlateEventIntoIncidents(
   if (existing) {
     if (!existing.eventIds.includes(event.eventId)) {
       existing.eventIds.push(event.eventId);
+      if (isDeviceAddress) existing.lastSourceIp = lastSourceIp;
       existing.timeline.push({
         timestamp: event.occurredAt,
         sourceIntegrationId: event.sourceIntegrationId,
@@ -124,6 +130,7 @@ export function correlateEventIntoIncidents(
     deviceId,
     deviceHostname,
     srcIp,
+    lastSourceIp,
     siteId,
     dataSource: event.dataSource ?? 'mock',
     eventIds: [event.eventId],
