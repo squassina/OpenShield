@@ -734,12 +734,15 @@ export class OpenShieldStore {
     });
   }
 
-  /** Sites can use the same private addresses, so a block is about a device of the incident's site. */
+  /** Blocks saved by older versions have no site of their own. */
+  private isBlockInSite(exec: ActionExecution, siteId: string): boolean {
+    const blockSite = exec.siteId ?? this.state.incidents.find((i) => i.id === exec.incidentId)?.siteId;
+    return !blockSite || blockSite === siteId;
+  }
+
+  /** Sites can use the same private addresses, so a block is about a device of its own site. */
   private isBlockTarget(exec: ActionExecution, device: NetworkDevice): boolean {
-    const incident = this.state.incidents.find((i) => i.id === exec.incidentId);
-    return (
-      canonicalIp(device.ip) === canonicalIp(exec.targetIp ?? '') && (!incident || device.siteId === incident.siteId)
-    );
+    return canonicalIp(device.ip) === canonicalIp(exec.targetIp ?? '') && this.isBlockInSite(exec, device.siteId);
   }
 
   private releaseBlockedItems(exec: ActionExecution, reason: RemovalReason): void {
@@ -806,6 +809,7 @@ export class OpenShieldStore {
       this.notify();
     };
     const start = () => ({
+      siteId,
       expiresAt: new Date(Date.now() + exec.ttlSeconds * 1000).toISOString(),
       rollbackAvailable: this.state.policies.find((p) => p.id === exec.policyId)?.rollbackSupported ?? true,
     });
@@ -828,6 +832,13 @@ export class OpenShieldStore {
     }
 
     if (!dns) assertValidIp(exec.targetIp ?? '');
+    // Without this, the rule would go to gateways of other sites, where the address can be another machine.
+    if (!dns && siteId && !targets.some((t) => !t.siteId || t.siteId === siteId)) {
+      const siteName = this.state.context.sites.find((s) => s.id === siteId)?.name ?? siteId;
+      throw new Error(
+        `Bloqueio não aplicado: o site "${siteName}" não tem gateway em API Real. Configure um gateway nesse site ou corrija o site do gateway em Configurações.`,
+      );
+    }
     const { maintenanceRuns } = this;
     const target = dns ? { domain: exec.targetDomain } : { ip: exec.targetIp };
     const key = dns ? `domain:${exec.targetDomain?.trim().toLowerCase()}` : `ip:${canonicalIp(exec.targetIp ?? '')}`;
@@ -1448,10 +1459,46 @@ export class OpenShieldStore {
     const isBlocked = this.listOutstandingBlocks({ ip }).some((e) => this.isBlockTarget(e, device));
     if (isBlocked && device.deviceType !== 'router') device.status = 'isolated';
     for (const incident of this.state.incidents) {
-      const isOpen = incident.status === 'open' || incident.status === 'investigating';
-      // An incident with srcIp is about an external source, which stays where it was seen.
-      if (isOpen && incident.deviceId === device.id && !incident.srcIp) incident.siteId = siteId;
+      if (['open', 'investigating', 'contained'].includes(incident.status)) this.followDevice(incident);
     }
+  }
+
+  /** Moves an incident to the site of its device. */
+  private followDevice(incident: Incident): void {
+    const device = this.state.devices.find((d) => d.id === incident.deviceId);
+    // An incident with srcIp is about an external source, which stays where it was seen.
+    if (incident.srcIp || !device || incident.siteId === device.siteId) return;
+    const executions = this.state.executions.filter((e) => e.incidentId === incident.id);
+    for (const exec of executions) {
+      if (exec.status !== 'awaiting_approval') exec.siteId ??= incident.siteId;
+    }
+    incident.siteId = device.siteId;
+    // A firewall block at the old site no longer contains the device. A DNS block still does.
+    const hasDnsBlock = executions.some((e) => isDnsBlock(e) && (e.status === 'active' || e.status === 'verified'));
+    if (incident.status === 'contained' && !hasDnsBlock) incident.status = 'investigating';
+  }
+
+  private noteAddress(device: NetworkDevice, siteId: string, ip: string, nowIso: string): void {
+    const now = Date.parse(nowIso);
+    const age = (iso: string) => now - Date.parse(iso);
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const addresses = (device.addresses ?? []).filter((a) => age(a.lastAt) < 7 * DAY_MS);
+    if (!device.addresses && device.ip && device.ip !== ip) {
+      addresses.push({ siteId: device.siteId, ip: device.ip, firstAt: device.lastSeenAt, lastAt: device.lastSeenAt });
+    }
+    const current = addresses.find((a) => a.siteId === siteId && a.ip === ip && age(a.lastAt) < DAY_MS);
+    if (current) current.lastAt = nowIso;
+    else addresses.push({ siteId, ip, firstAt: nowIso, lastAt: nowIso });
+    device.addresses = addresses;
+  }
+
+  /** Other addresses that the device had at the same time as `ip`, as machines behind a repeater do. */
+  private addressesSharedWith(device: NetworkDevice, ip: string): string[] {
+    const inSite = (device.addresses ?? []).filter((a) => a.siteId === device.siteId);
+    const periods = inSite.filter((a) => canonicalIp(a.ip) === canonicalIp(ip));
+    return inSite
+      .filter((a) => !periods.includes(a) && periods.some((p) => a.firstAt <= p.lastAt && p.firstAt <= a.lastAt))
+      .map((a) => canonicalIp(a.ip));
   }
 
   private upsertDiscoveredDevices(hints: DiscoveredDeviceHint[], siteId: string): number {
@@ -1481,6 +1528,9 @@ export class OpenShieldStore {
         existing.listedAt = { ...existing.listedAt, [siteId]: nowIso };
         if (isElsewhere && !hasMoved) continue;
         if (hasMoved) this.moveDeviceToSite(existing, siteId, hint.ip);
+        if (hint.ip && (existing.ip === hint.ip || (hintMac && macKey(existing.mac) === hintMac))) {
+          this.noteAddress(existing, siteId, hint.ip, nowIso);
+        }
         existing.lastSeenAt = nowIso;
         if (validHintMac && (!existing.mac || existing.mac === 'Não informado')) {
           existing.mac = validHintMac;
@@ -1521,6 +1571,7 @@ export class OpenShieldStore {
           ip: hint.ip,
           mac: validHintMac || 'Não informado',
           listedAt: { [siteId]: nowIso },
+          addresses: hint.ip ? [{ siteId, ip: hint.ip, firstAt: nowIso, lastAt: nowIso }] : [],
           vendor: hint.vendor || 'Descoberto via Rede',
           interfaceName: hint.interfaceName || 'br-lan',
           segment: hint.segment,
@@ -1952,10 +2003,7 @@ export class OpenShieldStore {
       );
 
       // Post-reboot firewall reconciliation on live OpenWrt gateway
-      const siteExecutions = this.state.executions.filter((exec) => {
-        const inc = this.state.incidents.find((i) => i.id === exec.incidentId);
-        return !inc || inc.siteId === adapter.siteId;
-      });
+      const siteExecutions = this.state.executions.filter((exec) => this.isBlockInSite(exec, adapter.siteId));
       const rec = await reconcileGatewayFirewallRulesLive(
         adapter,
         siteExecutions,
@@ -1999,10 +2047,7 @@ export class OpenShieldStore {
         throw new Error(`OPNsense (${adapter.name}) retornou HTTP ${res.status}.`);
       }
 
-      const siteExecutions = this.state.executions.filter((exec) => {
-        const inc = this.state.incidents.find((i) => i.id === exec.incidentId);
-        return !inc || inc.siteId === adapter.siteId;
-      });
+      const siteExecutions = this.state.executions.filter((exec) => this.isBlockInSite(exec, adapter.siteId));
       const rec = await reconcileGatewayFirewallRulesLive(
         adapter,
         siteExecutions,
@@ -2551,6 +2596,7 @@ export class OpenShieldStore {
     const ip = patch.ip?.trim() || dev.ip;
     const siteId = patch.siteId?.trim() || dev.siteId;
     if (siteId !== dev.siteId) this.moveDeviceToSite(dev, siteId, ip);
+    if (ip !== dev.ip) dev.addresses = undefined;
     dev.ip = ip;
     dev.lastSeenAt = new Date().toISOString();
 
@@ -2964,8 +3010,11 @@ export class OpenShieldStore {
 
     const srcIp = canonicalIp(attempt.srcIp);
     const device = this.state.devices.find((d) => d.siteId === attempt.siteId && canonicalIp(d.ip) === srcIp);
-    let incident = attempt.linkedIncidentId
-      ? this.state.incidents.find((i) => i.id === attempt.linkedIncidentId)
+    const origin = this.findIncidentOfAttempt(attempt);
+    this.assertAttemptIsCurrent(attempt, origin);
+    const isOriginOpen = origin?.status === 'open' || origin?.status === 'investigating';
+    let incident = attempt.linkedIncidentId || isOriginOpen
+      ? origin
       : this.state.incidents.find(
           (i) =>
             (i.status === 'open' || i.status === 'investigating') &&
@@ -3417,6 +3466,7 @@ export class OpenShieldStore {
       throw new Error('Incidente não encontrado.');
     }
     incident.status = status;
+    if (status === 'open' || status === 'investigating') this.followDevice(incident);
     this.addAudit({
       eventType: 'context.updated',
       actor: this.currentActor().actor,
@@ -3482,14 +3532,72 @@ export class OpenShieldStore {
   }
 
   /** A device keeps its last address in its record, even after another device takes that address. */
-  private assertDeviceHoldsIp(incident: Incident, targetIp: string | undefined): void {
+  private assertDeviceHoldsIp(incident: Incident, targetIp: string | undefined, siteId = incident.siteId): void {
+    // An incident with a source address is about that address, not about a device.
+    if (incident.srcIp || incident.deviceId.startsWith('src-') || !targetIp) return;
     const device = this.state.devices.find((d) => d.id === incident.deviceId);
-    if (incident.srcIp || !device || !targetIp) return;
     const ip = canonicalIp(targetIp);
-    const holder = this.state.devices.find((d) => d.siteId === device.siteId && canonicalIp(d.ip) === ip);
+    const holder = this.state.devices.find((d) => d.siteId === siteId && canonicalIp(d.ip) === ip);
     if (holder && holder !== device) {
       throw new Error(
-        `Bloqueio não aplicado: o endereço ${targetIp} de "${device.hostname}" agora é usado por "${holder.hostname}". Sincronize o gateway para obter o endereço atual.`,
+        `Bloqueio não aplicado: o endereço ${targetIp} de "${device?.hostname ?? incident.deviceHostname}" agora é usado por "${holder.hostname}". Sincronize o gateway para obter o endereço atual.`,
+      );
+    }
+  }
+
+  /** Machines behind a repeater can share one MAC, and so one record. Its address may not be the attacker's. */
+  private assertAddressNotShared(incident: Incident, targetIp: string | undefined): void {
+    const device = this.state.devices.find((d) => d.id === incident.deviceId);
+    if (incident.srcIp || !device || !targetIp) return;
+    const first = this.state.events.find((e) => e.eventId === incident.eventIds[0]);
+    const source = first?.payload.srcIp ?? first?.payload.clientIp;
+    const shared = this.addressesSharedWith(device, targetIp);
+    if (typeof source === 'string' ? shared.includes(canonicalIp(source)) : shared.length > 0) {
+      throw new Error(
+        `Bloqueio não aplicado: "${device.hostname}" aparece com vários endereços ao mesmo tempo (${[canonicalIp(targetIp), ...new Set(shared)].join(', ')}), e não é possível saber qual deles bloquear. Para uma tentativa de acesso ao roteador, bloqueie o endereço exato na lista de tentativas.`,
+      );
+    }
+  }
+
+  /** The incident of the event that started a router access attempt. */
+  private findIncidentOfAttempt(attempt: RouterAccessAttempt): Incident | undefined {
+    if (attempt.linkedIncidentId) return this.state.incidents.find((i) => i.id === attempt.linkedIncidentId);
+    const ip = canonicalIp(attempt.srcIp);
+    const distance = (e: OpenShieldEventV1) => Math.abs(Date.parse(e.occurredAt) - Date.parse(attempt.firstSeenAt));
+    const [event] = this.state.events
+      .filter(
+        (e) =>
+          e.eventType === 'router.access_attempt' &&
+          typeof e.payload.srcIp === 'string' &&
+          canonicalIp(e.payload.srcIp) === ip &&
+          this.state.integrations.find((i) => i.id === e.sourceIntegrationId)?.siteId === attempt.siteId,
+      )
+      .sort((a, b) => distance(a) - distance(b));
+    return event && this.state.incidents.find((i) => i.eventIds.includes(event.eventId));
+  }
+
+  /** Refuses if the device that made the attempt no longer has the address. */
+  private assertAttemptIsCurrent(attempt: RouterAccessAttempt, origin: Incident | undefined): void {
+    const ip = canonicalIp(attempt.srcIp);
+    if (origin) {
+      this.assertDeviceHoldsIp(origin, ip, attempt.siteId);
+      const device = this.state.devices.find((d) => d.id === origin.deviceId);
+      if (origin.srcIp || !device) return;
+      const hasIp = canonicalIp(device.ip) === ip || this.addressesSharedWith(device, device.ip).includes(ip);
+      if (hasIp && (!attempt.siteId || device.siteId === attempt.siteId)) return;
+      throw new Error(
+        `Bloqueio não aplicado: "${device.hostname}" não usa mais o endereço ${attempt.srcIp}, e agora está em ${device.ip}. Bloqueie a partir do incidente do dispositivo.`,
+      );
+    }
+    // The event is no longer in the recent list.
+    const periodOf = (d: NetworkDevice) =>
+      d.addresses?.find((a) => a.siteId === attempt.siteId && canonicalIp(a.ip) === ip);
+    const holder = this.state.devices.find((d) => d.siteId === attempt.siteId && canonicalIp(d.ip) === ip);
+    const heldSince = holder && periodOf(holder)?.firstAt;
+    const earlier = this.state.devices.find((d) => d !== holder && periodOf(d));
+    if (holder && heldSince && earlier && Date.parse(attempt.firstSeenAt) < Date.parse(heldSince)) {
+      throw new Error(
+        `Bloqueio não aplicado: o endereço ${attempt.srcIp} era de "${earlier.hostname}" e agora é usado por "${holder.hostname}".`,
       );
     }
   }
@@ -3544,7 +3652,10 @@ export class OpenShieldStore {
         ? this.resolveIncidentTargetDomain(incident)
         : undefined;
     const { targetIp, targetSegment } = this.resolveIncidentTargetIp(incident);
-    if (actionType !== 'dns_block_domain' && actionType !== 'dry_run_only') this.assertDeviceHoldsIp(incident, targetIp);
+    if (actionType !== 'dns_block_domain' && actionType !== 'dry_run_only') {
+      this.assertDeviceHoldsIp(incident, targetIp);
+      this.assertAddressNotShared(incident, targetIp);
+    }
     const executionId = `act-${crypto.randomUUID().slice(0, 8)}`;
 
     const needsApproval = effectiveLevel === 'L3';
@@ -3604,6 +3715,7 @@ export class OpenShieldStore {
 
     const inc = this.state.incidents.find((i) => i.id === exec.incidentId);
     const currentIp = inc && isFirewallBlock(exec) ? this.resolveIncidentTargetIp(inc).targetIp : undefined;
+    if (inc && currentIp) this.assertAddressNotShared(inc, currentIp);
     if (currentIp && canonicalIp(currentIp) !== canonicalIp(exec.targetIp ?? '')) {
       throw new Error(
         `Bloqueio não aplicado: o alvo mudou de ${exec.targetIp} para ${currentIp}, e o endereço antigo pode ser de outro dispositivo. Proponha o bloqueio novamente.`,
