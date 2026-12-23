@@ -85,6 +85,10 @@ export interface NetworkDevice {
   interfaceName: string;
   segment: string;
   siteId: string;
+  /** When discovery at each site last listed this device. */
+  listedAt?: Record<string, string>;
+  /** The addresses that discovery listed for this device in the last days, by site. */
+  addresses?: Array<{ siteId: string; ip: string; firstAt: string; lastAt: string }>;
   riskScore: number;
   status: 'nominal' | 'attention' | 'isolated';
   lastSeenAt: string;
@@ -142,6 +146,10 @@ export interface Incident {
   deviceHostname: string;
   /** The source address, when it is not the address of the known device in `deviceId`. */
   srcIp?: string;
+  /** The address of the last alert from the known device in `deviceId`. Its event can leave the recent list. */
+  lastSourceIp?: string;
+  /** Set when the device is removed, to recognize it if it is discovered again under another ID. */
+  removedDeviceMac?: string;
   siteId: string;
   dataSource?: 'mock' | 'live';
   eventIds: string[];
@@ -178,6 +186,8 @@ export interface GatewayEnforcementDetail {
 export interface ActionExecution {
   id: string;
   incidentId: string;
+  /** Where the block was applied. The incident can move to another site later. */
+  siteId?: string;
   policyId: string;
   targetLabel: string;
   targetDomain?: string;
@@ -478,4 +488,6 @@ export interface WorkspaceState {
   notificationHistory?: NotificationDispatchRecord[];
   aiUsageHistory?: AiUsageRecord[];
   routerAccessAttempts?: RouterAccessAttempt[];
+  /** Set once `srcIp` was filled in for the incidents of versions that did not save it. */
+  incidentSourcesFilled?: boolean;
 }

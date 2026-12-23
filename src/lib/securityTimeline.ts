@@ -41,6 +41,7 @@ function resolveDeviceName(
   devices: NetworkDevice[],
   deviceId?: string,
   candidateIp?: string,
+  siteId?: string,
 ): string | undefined {
   if (deviceId) {
     const byId = devices.find((d) => d.id === deviceId);
@@ -49,7 +50,7 @@ function resolveDeviceName(
   if (candidateIp) {
     const clean = normalizeIp(candidateIp);
     if (clean) {
-      const byIp = devices.find((d) => normalizeIp(d.ip) === clean);
+      const byIp = devices.find((d) => (!siteId || d.siteId === siteId) && normalizeIp(d.ip) === clean);
       if (byIp) return byIp.hostname;
     }
   }
@@ -180,7 +181,7 @@ export function buildSecurityTimeline(
     }
 
     const integration = integrationById.get(ev.sourceIntegrationId);
-    const deviceName = resolveDeviceName(scopedDevices, ev.deviceId, candidateIp);
+    const deviceName = resolveDeviceName(scopedDevices, ev.deviceId, candidateIp, integration?.siteId);
     const targetParts = [deviceName, candidateIp].filter(Boolean);
 
     items.push({

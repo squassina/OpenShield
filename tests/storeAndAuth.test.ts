@@ -186,3 +186,31 @@ describe('OpenShieldStore, Correlator & AuthService', () => {
     expect(auth.listUsers()).toHaveLength(1);
   });
 });
+
+it('discovers devices with the same address in different sites', () => {
+  const { store } = createIsolatedStore();
+  const discover = (siteId: string, mac: string | undefined, ip: string, segment: NetworkDevice['segment']) =>
+    store['upsertDiscoveredDevices']([{ hostname: `cam-${siteId}`, ip, mac, segment, deviceType: 'iot' }], siteId);
+  const devices = () =>
+    store.getState().devices.map((d) => [d.siteId, d.mac, d.ip, d.segment]).sort();
+
+  discover('site-home', undefined, '192.168.1.50', 'lan');
+  discover('site-b', 'AA:BB:CC:00:00:02', '192.168.1.50', 'iot');
+  expect(devices()).toEqual([
+    ['site-b', 'AA:BB:CC:00:00:02', '192.168.1.50', 'iot'],
+    ['site-home', 'Não informado', '192.168.1.50', 'lan'],
+  ]);
+
+  // Within a site the address still identifies the device, and a MAC identifies it anywhere.
+  discover('site-home', 'AA:BB:CC:00:00:01', '192.168.1.50', 'lan');
+  discover('site-b', 'AA:BB:CC:00:00:02', '192.168.1.60', 'iot');
+  expect(devices()).toEqual([
+    ['site-b', 'AA:BB:CC:00:00:02', '192.168.1.60', 'iot'],
+    ['site-home', 'AA:BB:CC:00:00:01', '192.168.1.50', 'lan'],
+  ]);
+
+  // A device that moved to another site belongs to that site.
+  discover('site-b', 'AA:BB:CC:00:00:01', '10.0.0.20', 'lan');
+  expect(devices()).toContainEqual(['site-b', 'AA:BB:CC:00:00:01', '10.0.0.20', 'lan']);
+  expect(devices()).toHaveLength(2);
+});

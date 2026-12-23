@@ -283,4 +283,30 @@ describe('deriveDeviceHealth', () => {
     expect(health.status).toBe('offline');
     expect(health.latencyMs).toBe(420);
   });
+
+  it('uses only the services and events of the site of the device', () => {
+    const router = createDevice({ id: 'rt-a', hostname: 'router', ip: '192.168.1.1', deviceType: 'router' });
+    const routerB = { ...router, id: 'rt-b', siteId: 'site-b' };
+    const state = createBaseState([router, routerB]);
+    state.integrations = [
+      { ...state.integrations[0], lastLatencyMs: 11 },
+      { ...state.integrations[0], id: 'gw-b', siteId: 'site-b', lastLatencyMs: 22 },
+    ];
+    expect(deriveDeviceHealth(router, state, NOW_MS).latencyMs).toBe(11);
+    expect(deriveDeviceHealth(routerB, state, NOW_MS).latencyMs).toBe(22);
+
+    state.events = [
+      createEvent({ sourceIntegrationId: 'gw-b', payload: { srcIp: '192.168.1.1', reachable: false } }),
+    ];
+    expect(deriveDeviceHealth(router, state, NOW_MS).status).toBe('online');
+    expect(deriveDeviceHealth(routerB, state, NOW_MS).status).toBe('offline');
+    // An explicit ID names the device, wherever the source is.
+    state.events[0].deviceId = 'rt-a';
+    expect(deriveDeviceHealth(router, state, NOW_MS).status).toBe('offline');
+
+    // A router without a gateway in its site has no latency of another site.
+    state.events = [];
+    state.integrations.pop();
+    expect(deriveDeviceHealth(routerB, state, NOW_MS).latencyMs).not.toBe(11);
+  });
 });
