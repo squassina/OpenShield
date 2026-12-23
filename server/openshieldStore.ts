@@ -748,9 +748,11 @@ export class OpenShieldStore {
   }
 
   private releaseBlockedItems(exec: ActionExecution, reason: RemovalReason): void {
-    if (isFirewallBlock(exec) && exec.targetIp && this.listOutstandingBlocks({ ip: exec.targetIp }).length === 0) {
+    if (isFirewallBlock(exec) && exec.targetIp) {
+      const remaining = this.listOutstandingBlocks({ ip: exec.targetIp });
       for (const dev of this.state.devices) {
-        if (dev.status === 'isolated' && this.isBlockTarget(exec, dev)) dev.status = 'attention';
+        const isBlocked = remaining.some((e) => this.isBlockTarget(e, dev));
+        if (dev.status === 'isolated' && this.isBlockTarget(exec, dev) && !isBlocked) dev.status = 'attention';
       }
     }
     if (isDnsBlock(exec) && exec.targetDomain && exec.enforcementMode === 'live') {
@@ -843,9 +845,14 @@ export class OpenShieldStore {
     }
     const { maintenanceRuns } = this;
     const target = dns ? { domain: exec.targetDomain } : { ip: exec.targetIp };
-    const key = dns ? `domain:${exec.targetDomain?.trim().toLowerCase()}` : `ip:${canonicalIp(exec.targetIp ?? '')}`;
-    const outstanding = this.listOutstandingBlocks(target).map((e) => e.id);
-    if (outstanding.length > 0 || this.reservedTargets.has(key)) {
+    // Another site can have the same address, so only a block on one of the same gateways counts.
+    const isOnTarget = (e: ActionExecution) =>
+      !e.gatewayResults?.length || e.gatewayResults.some((r) => targets.some((t) => t.id === r.gatewayId));
+    const keys = dns
+      ? [`domain:${exec.targetDomain?.trim().toLowerCase()}`]
+      : targets.map((t) => `ip:${t.id}:${canonicalIp(exec.targetIp ?? '')}`);
+    const outstanding = this.listOutstandingBlocks(target).filter((e) => dns || isOnTarget(e)).map((e) => e.id);
+    if (outstanding.length > 0 || keys.some((key) => this.reservedTargets.has(key))) {
       throw new OpenShieldError(
         'BLOCK_OUTSTANDING',
         409,
@@ -855,7 +862,7 @@ export class OpenShieldStore {
     }
 
     // Reserved until the block is saved, so that simultaneous requests cannot both pass.
-    this.reservedTargets.add(key);
+    for (const key of keys) this.reservedTargets.add(key);
     try {
       if (!dns) {
         await assertNotProtected(exec.targetIp ?? '', targets, selectLiveGatewayAdapters(this.state.integrations));
@@ -885,7 +892,7 @@ export class OpenShieldStore {
         verificationDetail: `${intro} Aplicando; aguardando confirmação.`,
       });
     } finally {
-      this.reservedTargets.delete(key);
+      for (const key of keys) this.reservedTargets.delete(key);
     }
 
     const results = await this.whileApplying(exec.id, async () => {
@@ -1239,6 +1246,28 @@ export class OpenShieldStore {
     return moved;
   }
 
+  /** What the service saw or blocked at its old site belongs to the new one. Devices follow at the next sync. */
+  private setServiceSite(adapter: IntegrationAdapter, siteId: string): void {
+    const oldSiteId = adapter.siteId;
+    if (siteId === oldSiteId) return;
+    const isAtOldSite = (id: string) => this.state.integrations.find((i) => i.id === id)?.siteId === oldSiteId;
+    const blocks = this.state.executions.filter((e) => this.isBlockInSite(e, oldSiteId));
+    adapter.siteId = siteId;
+    for (const exec of blocks) {
+      const gatewayIds = exec.gatewayResults?.map((r) => r.gatewayId) ?? [];
+      if (gatewayIds.includes(adapter.id) && !gatewayIds.some(isAtOldSite)) exec.siteId = siteId;
+    }
+    for (const incident of this.state.incidents) {
+      const sourceIds = incident.timeline.map((t) => t.sourceIntegrationId);
+      const isExternal = Boolean(incident.srcIp) || incident.deviceId.startsWith('src-');
+      if (!isExternal || incident.siteId !== oldSiteId) continue;
+      if (sourceIds.includes(adapter.id) && !sourceIds.some(isAtOldSite)) incident.siteId = siteId;
+    }
+    for (const attempt of this.state.routerAccessAttempts ?? []) {
+      if (attempt.sourceIntegrationId === adapter.id && attempt.siteId === oldSiteId) attempt.siteId = siteId;
+    }
+  }
+
   private forgetCredential(credentialId: string, owner: { name: string; usernameHint?: string }): void {
     owner.usernameHint = undefined;
     if (!this.persistence.getServiceCredential(credentialId)) return;
@@ -1262,7 +1291,7 @@ export class OpenShieldStore {
     }
     const moved = patch.liveEndpointUrl !== undefined && this.setServiceUrl(adapter, patch.liveEndpointUrl.trim());
     if (patch.siteId !== undefined && patch.siteId.trim()) {
-      adapter.siteId = patch.siteId.trim();
+      this.setServiceSite(adapter, patch.siteId.trim());
     }
     if (patch.mode !== undefined) adapter.mode = patch.mode;
     if (patch.modelName !== undefined) {
@@ -1476,8 +1505,12 @@ export class OpenShieldStore {
     }
     incident.siteId = device.siteId;
     // A firewall block at the old site no longer contains the device. A DNS block still does.
-    const hasDnsBlock = executions.some((e) => isDnsBlock(e) && (e.status === 'active' || e.status === 'verified'));
-    if (incident.status === 'contained' && !hasDnsBlock) incident.status = 'investigating';
+    const isContained = executions.some(
+      (e) =>
+        (e.status === 'active' || e.status === 'verified') &&
+        (isDnsBlock(e) || (isFirewallBlock(e) && this.isBlockTarget(e, device))),
+    );
+    if (incident.status === 'contained' && !isContained) incident.status = 'investigating';
   }
 
   private noteAddress(device: NetworkDevice, siteId: string, ip: string, nowIso: string): void {
@@ -1520,24 +1553,28 @@ export class OpenShieldStore {
       const existing =
         devices.find((d) => hint.id && d.id === hint.id) ??
         devices.find((d) => hintMac && macKey(d.mac) === hintMac) ??
+        devices.find((d) => d.siteId === siteId && hint.otherMacs?.some((mac) => macKey(mac) === macKey(d.mac))) ??
         devices.find(
           (d) => d.siteId === siteId && d.ip === hint.ip && (!hintMac || !macKey(d.mac) || macKey(d.mac) === hintMac),
         );
 
       if (existing) {
+        if (hint.otherMacs?.some((mac) => macKey(mac) === macKey(existing.mac))) existing.mac = validHintMac ?? existing.mac;
         const isElsewhere = existing.siteId !== siteId && hintMac !== '' && macKey(existing.mac) === hintMac;
         const hasMoved = isElsewhere && this.hasMovedToSite(existing, siteId);
-        existing.listedAt = { ...existing.listedAt, [siteId]: nowIso };
+        if (hint.isStored && isElsewhere) continue;
+        if (!hint.isStored) existing.listedAt = { ...existing.listedAt, [siteId]: nowIso };
         if (isElsewhere && !hasMoved) continue;
         if (hasMoved) this.moveDeviceToSite(existing, siteId, hint.ip);
-        if (hint.ip && (existing.ip === hint.ip || (hintMac && macKey(existing.mac) === hintMac))) {
+        if (!hint.isStored && hint.ip && (existing.ip === hint.ip || (hintMac && macKey(existing.mac) === hintMac))) {
           this.noteAddress(existing, siteId, hint.ip, nowIso);
         }
         existing.lastSeenAt = nowIso;
         if (validHintMac && (!existing.mac || existing.mac === 'Não informado')) {
           existing.mac = validHintMac;
         }
-        if (hint.ip && hintMac && macKey(existing.mac) === hintMac) {
+        // A stored address may belong to another machine by now.
+        if (hint.ip && hintMac && macKey(existing.mac) === hintMac && !(hint.isStored && existing.ip)) {
           existing.ip = hint.ip;
         }
         if (
@@ -1572,8 +1609,8 @@ export class OpenShieldStore {
           hostname: hint.hostname,
           ip: hint.ip,
           mac: validHintMac || 'Não informado',
-          listedAt: { [siteId]: nowIso },
-          addresses: hint.ip ? [{ siteId, ip: hint.ip, firstAt: nowIso, lastAt: nowIso }] : [],
+          listedAt: hint.isStored ? {} : { [siteId]: nowIso },
+          addresses: hint.ip && !hint.isStored ? [{ siteId, ip: hint.ip, firstAt: nowIso, lastAt: nowIso }] : [],
           vendor: hint.vendor || 'Descoberto via Rede',
           interfaceName: hint.interfaceName || 'br-lan',
           segment: hint.segment,
@@ -1588,7 +1625,7 @@ export class OpenShieldStore {
         addedOrUpdated += 1;
       }
       // Lookups by address use the first match, so the current holder goes before a device that had it earlier.
-      const holder = hintMac ? this.state.devices.find((d) => d.siteId === siteId && macKey(d.mac) === hintMac) : undefined;
+      const holder = hintMac && !hint.isStored ? this.state.devices.find((d) => d.siteId === siteId && macKey(d.mac) === hintMac) : undefined;
       if (holder && this.state.devices.find((d) => d.siteId === siteId && d.ip === holder.ip) !== holder) {
         this.state.devices = [holder, ...this.state.devices.filter((d) => d !== holder)];
       }
@@ -2005,10 +2042,9 @@ export class OpenShieldStore {
       );
 
       // Post-reboot firewall reconciliation on live OpenWrt gateway
-      const siteExecutions = this.state.executions.filter((exec) => this.isBlockInSite(exec, adapter.siteId));
       const rec = await reconcileGatewayFirewallRulesLive(
         adapter,
-        siteExecutions,
+        this.state.executions,
         (id) => this.getCredential(id),
         Boolean(this.state.context.persistentUciFirewall),
         (id, run) => this.whileApplying(id, run),
@@ -2049,10 +2085,9 @@ export class OpenShieldStore {
         throw new Error(`OPNsense (${adapter.name}) retornou HTTP ${res.status}.`);
       }
 
-      const siteExecutions = this.state.executions.filter((exec) => this.isBlockInSite(exec, adapter.siteId));
       const rec = await reconcileGatewayFirewallRulesLive(
         adapter,
-        siteExecutions,
+        this.state.executions,
         (id) => this.getCredential(id),
         false,
         (id, run) => this.whileApplying(id, run),
