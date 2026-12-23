@@ -21,10 +21,10 @@ export interface DiscoveredDeviceHint {
   interfaceName?: string;
   segment: NetworkDevice['segment'];
   deviceType: NetworkDevice['deviceType'];
-  /** The router only remembers this device. Its neighbour table does not list it now. */
-  isStored?: boolean;
-  /** Other network cards of the same machine: the router reserves this address and name for them too. */
-  otherMacs?: string[];
+  /** Set if the router only remembers this device. Its neighbour table does not list it as live now. */
+  rememberedIps?: string[];
+  /** The neighbour table still lists the device, but did not confirm it recently. It may have left. */
+  isStale?: boolean;
 }
 
 export interface ParsedRouterAccessLogEntry {
@@ -55,6 +55,7 @@ export interface Ip4NeighEntry {
   mac: string;
   ip: string;
   dev: string;
+  isStale?: boolean;
 }
 
 const MAC_REGEX = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
@@ -147,7 +148,8 @@ export function parseIp4NeighText(rawText: string): Ip4NeighEntry[] {
         if (tokens[i] === 'lladdr' && tokens[i + 1]) mac = tokens[i + 1];
       }
       if (MAC_REGEX.test(mac) && mac !== '00:00:00:00:00:00' && dev) {
-        rows.push({ ip: tokens[0], mac: mac.toUpperCase(), dev });
+        const isStale = /^(STALE|FAILED)$/i.test(tokens[tokens.length - 1]);
+        rows.push({ ip: tokens[0], mac: mac.toUpperCase(), dev, ...(isStale && { isStale }) });
         continue;
       }
 
@@ -191,6 +193,7 @@ export function mapOpenWrtNeighbors(input: {
       vendor: input.defaultVendor || 'Descoberto via OpenWrt (ubus/neigh)',
       interfaceName: iface,
       segment: inferSegmentFromInterface(iface, dev),
+      ...(row.isStale && { isStale: true }),
       deviceType: inferDeviceTypeFromHint(hostname, iface),
     });
   }
@@ -701,26 +704,21 @@ export async function syncOpenWrtReadOnly(
     defaultVendor: 'Descoberto via OpenWrt (ubus + ip neigh)',
   });
 
-  const liveByIp = new Map(mappedNeighbors.map((d) => [d.ip, d]));
-  const liveMacs = new Set(mappedNeighbors.map((d) => d.mac));
+  const liveNeighbors = mappedNeighbors.filter((d) => !d.isStale);
+  const liveIps = new Set(liveNeighbors.map((d) => d.ip));
+  const liveMacs = new Set(liveNeighbors.map((d) => d.mac));
   discoveredDevices.push(...mappedNeighbors);
 
   // Merge any remaining IPv4 hosts present in luci-rpc.getHostHints if neighbor table was restricted
   const defaultLanIface = interfaces.includes('lan') ? 'lan' : interfaces[0] || 'br-lan';
   for (const [mac, rawInfo] of Object.entries(hostHints)) {
     const info = rawInfo as { ipaddrs?: string[]; name?: string };
-    const ip = Array.isArray(info.ipaddrs) && info.ipaddrs[0] ? String(info.ipaddrs[0]) : '';
     const macUp = mac.toUpperCase();
     // A name entry can be an old lease or a reservation, so a live neighbour wins.
+    const ips = (Array.isArray(info.ipaddrs) ? info.ipaddrs : []).map(String).filter((ip) => ip && !liveIps.has(ip));
+    const [ip] = ips;
     if (!ip || liveMacs.has(macUp)) continue;
     const hostname = info.name ? String(info.name).trim() : '(sem-nome)';
-    const live = liveByIp.get(ip);
-    if (live) {
-      if (info.name && live.hostname.toLowerCase() === hostname.toLowerCase()) {
-        live.otherMacs = [...(live.otherMacs ?? []), macUp];
-      }
-      continue;
-    }
 
     discoveredDevices.push({
       hostname,
@@ -730,7 +728,7 @@ export async function syncOpenWrtReadOnly(
       interfaceName: defaultLanIface,
       segment: inferSegmentFromInterface(defaultLanIface),
       deviceType: inferDeviceTypeFromHint(hostname, defaultLanIface),
-      isStored: hasNeighTable,
+      ...(hasNeighTable && { rememberedIps: ips }),
     });
   }
 

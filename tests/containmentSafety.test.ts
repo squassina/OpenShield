@@ -1165,7 +1165,7 @@ describe('a sync with a real router reply', () => {
   const PRINTER = 'AA:BB:CC:00:00:0B';
   const HOME_IP = '192.168.1.20';
   const quarantine = (incidentId: string) => ({ incidentId, policyId: 'pol-iot-quarantine', ttlSeconds: 600 });
-  type Router = { live: Array<[ip: string, mac: string]>; names: Array<[mac: string, name: string, ip: string]> };
+  type Router = { live: Array<[ip: string, mac: string, state?: string]>; names: Array<[mac: string, name: string, ip: string]> };
 
   function setup() {
     const gateways = [newGateway(), network.add('openwrt', 'http://192.0.2.2')];
@@ -1184,7 +1184,7 @@ describe('a sync with a real router reply', () => {
           return reply(Object.fromEntries(names.map(([mac, name, ip]) => [mac, { name, ipaddrs: [ip] }])));
         }
         if (object === 'file' && method === 'exec' && args.command === 'ip') {
-          const stdout = live.map(([ip, mac]) => `${ip} dev br-lan lladdr ${mac} REACHABLE\n`).join('');
+          const stdout = live.map(([ip, mac, state = 'REACHABLE']) => `${ip} dev br-lan lladdr ${mac} ${state}\n`).join('');
           return reply({ code: 0, stdout });
         }
         return undefined;
@@ -1214,6 +1214,9 @@ describe('a sync with a real router reply', () => {
     await sync(0, { live: [['192.168.1.99', CABLE]], names });
     expect(incident(alert(HOME_IP)).deviceHostname).toBe('printer');
     if (where === 'is there') {
+      // The router remembers another address than the last live one.
+      await expect(block(id)).rejects.toThrow('192.168.1.30');
+      await sync(0, { live: [['192.168.1.30', LAPTOP]], names });
       await block(id);
       expect(blocked()).toEqual([['192.168.1.30'], []]);
     } else {
@@ -1223,17 +1226,86 @@ describe('a sync with a real router reply', () => {
     expect(devices('printer')[0].status).not.toBe('isolated');
   });
 
-  it('keeps one record for a computer that changes from Wi-Fi to cable', async () => {
-    const { sync, alert, block, blocked, devices } = setup();
+  it('blocks a computer that changed from Wi-Fi to cable after a new alert', async () => {
+    const { sync, alert, block, blocked } = setup();
     const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP], [CABLE, 'Laptop', HOME_IP]];
     await sync(0, { live: [[HOME_IP, LAPTOP]], names });
     const id = alert(HOME_IP);
     await sync(0, { live: [[HOME_IP, CABLE]], names });
-    expect(devices('laptop')).toMatchObject([{ mac: CABLE, ip: HOME_IP }]);
+    await expect(block(id)).rejects.toThrow('novo alerta');
+    await block(alert(HOME_IP));
+    expect(blocked()).toEqual([[HOME_IP], []]);
+  });
+
+  it('does not mix up two phones that have the same name', async () => {
+    const { sync, alert, block, blocked } = setup();
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'iPhone', HOME_IP]] });
+    const id = alert(HOME_IP);
+    await sync(0, { live: [[HOME_IP, CABLE]], names: [[LAPTOP, 'iPhone', HOME_IP], [CABLE, 'iPhone', HOME_IP]] });
+    await expect(block(id)).rejects.toThrow('iPhone');
+    await sync(0, { live: [[HOME_IP, CABLE], ['192.168.1.30', LAPTOP]], names: [[LAPTOP, 'iPhone', '192.168.1.30']] });
+    await block(id);
+    expect(blocked()).toEqual([['192.168.1.30'], []]);
+  });
+
+  it.each([
+    ['another device has the address', [[LAPTOP, 'laptop', '192.168.1.30'], [PRINTER, 'printer', HOME_IP]], [], '192.168.1.30'],
+    ['only another device is listed', [[PRINTER, 'printer', HOME_IP]], [], undefined],
+    ['the device has a new address', [[LAPTOP, 'laptop', '192.168.1.30']], [], '192.168.1.30'],
+    ['the old neighbour is stale', [[LAPTOP, 'laptop', '192.168.1.30'], [PRINTER, 'printer', HOME_IP]], [[HOME_IP, LAPTOP, 'STALE']], '192.168.1.30'],
+  ] as Array<[string, Router['names'], Router['live'], string | undefined]>)(
+    'refuses a block until a live listing settles the address (%s)',
+    async (_name, names, live, newIp) => {
+      const { store, state, sync, alert, block, blocked } = setup();
+      await sync(0, { live: [[HOME_IP, LAPTOP], ['192.168.1.40', PRINTER]], names: [[LAPTOP, 'laptop', HOME_IP]] });
+      const id = alert(HOME_IP);
+      for (const policy of state.policies) policy.maxAutonomyLevel = 'L3';
+      const pending = await block(id);
+      await sync(0, { live, names });
+      await expect(store.approveL3Execution(pending.id)).rejects.toThrow('não aplicado');
+      for (const policy of state.policies) policy.maxAutonomyLevel = 'L2';
+      await expect(block(id)).rejects.toThrow('não confirma');
+      expect(blocked()).toEqual([[], []]);
+
+      await sync(0, { live: [[newIp ?? HOME_IP, LAPTOP]], names });
+      await block(id);
+      expect(blocked()).toEqual([[newIp ?? HOME_IP], []]);
+    },
+  );
+
+  it.each(['absent', 'stale'])('still blocks a quiet device (%s)', async (row) => {
+    const { sync, alert, block, blocked } = setup();
+    const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP]];
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+    const id = alert(HOME_IP);
+    await sync(0, { live: row === 'stale' ? [[HOME_IP, LAPTOP, 'STALE']] : [], names });
     await block(id);
     expect(blocked()).toEqual([[HOME_IP], []]);
+  });
+
+  it('moves the devices of a corrected gateway, also the quiet ones', async () => {
+    const { store, state, sync, alert, block, blocked, devices, incident } = setup();
+    const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP]];
     await sync(0, { live: [[HOME_IP, LAPTOP]], names });
-    expect(devices('laptop')).toMatchObject([{ mac: LAPTOP, status: 'isolated' }]);
+    const id = alert(HOME_IP);
+    const execution = await block(id);
+    await store.updateIntegrationConfig('gw-a', { siteId: 'site-c' });
+    expect(incident(id)).toMatchObject({ siteId: 'site-c', status: 'contained' });
+    await store.rollbackExecution(execution.id);
+    expect(devices('laptop')).toMatchObject([{ siteId: 'site-c', status: 'attention' }]);
+    expect(state.devices.some((d) => d.siteId === 'site-home')).toBe(false);
+    await sync(0, { live: [], names });
+    await block(id);
+    expect(blocked()).toEqual([[HOME_IP], []]);
+  });
+
+  it('leaves the devices of another gateway when the site of a gateway is corrected', async () => {
+    const { store, state, sync, devices } = setup();
+    const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP]];
+    state.integrations[1].siteId = 'site-home';
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+    await store.updateIntegrationConfig('gw-b', { siteId: 'site-c' });
+    expect(devices('laptop')).toMatchObject([{ siteId: 'site-home' }]);
   });
 
   it('still adds a device that the router only remembers', async () => {
@@ -1242,19 +1314,20 @@ describe('a sync with a real router reply', () => {
     expect(devices('laptop')).toMatchObject([{ ip: HOME_IP, siteId: 'site-home' }]);
   });
 
-  it('moves a device back although the other router remembers it', async () => {
+  it.each(['is gone', 'is stale'])('moves a device back although the other router remembers it (its row %s)', async (row) => {
+    const old = (ip: string): Router['live'] => (row === 'is stale' ? [[ip, LAPTOP, 'STALE']] : []);
     const { sync, alert, block, blocked, devices, incident } = setup();
     const homeNames: Router['names'] = [[LAPTOP, 'laptop', HOME_IP]];
     const officeNames: Router['names'] = [[LAPTOP, 'laptop', '10.0.0.5']];
     await sync(0, { live: [[HOME_IP, LAPTOP]], names: homeNames });
     await sync(0, { live: [], names: homeNames });
     await sync(1, { live: [['10.0.0.5', LAPTOP]], names: officeNames });
-    for (let i = 0; i < 20; i += 1) await sync(0, { live: [], names: homeNames });
+    for (let i = 0; i < 20; i += 1) await sync(0, { live: old(HOME_IP), names: homeNames });
     expect(devices('laptop')).toMatchObject([{ siteId: 'site-b', ip: '10.0.0.5' }]);
     const id = alert('10.0.0.5', 'gw-b');
     for (let i = 0; i < 20; i += 1) {
       await sync(0, { live: [[HOME_IP, LAPTOP]], names: homeNames });
-      await sync(1, { live: [], names: officeNames });
+      await sync(1, { live: old('10.0.0.5'), names: officeNames });
     }
     expect(devices('laptop')).toMatchObject([{ siteId: 'site-home', ip: HOME_IP }]);
     expect(incident(id).siteId).toBe('site-home');
