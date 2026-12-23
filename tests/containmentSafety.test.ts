@@ -1453,6 +1453,71 @@ describe('a sync with a real router reply', () => {
     expect(blocked()).toEqual([['192.168.1.30'], []]);
   });
 
+  // The laptop had the address. Then the gateway that saw it goes away, and a quiet printer gets the address.
+  const gone = ['is removed', 'is set to mock', 'fails to sync', 'is not synced', 'is added again'] as const;
+  const arrivals = ['as a new stale row', 'as a new name entry', 'from another address', 'back from before'] as const;
+  const cases = gone.flatMap((how) =>
+    arrivals.flatMap((arrival) =>
+      [5, 26 * 60].flatMap((minutes) => [true, false].map((hasNames) => ({ how, arrival, minutes, hasNames }))),
+    ),
+  );
+  it.each(cases)(
+    'does not block the next holder of an address (gateway $how, printer $arrival, $minutes min, names $hasNames)',
+    async ({ how, arrival, minutes, hasNames }) => {
+      const { store, state, gateways, sync, alert, block, blocked, incident } = setup();
+      const [first, second] = how === 'is added again' ? [0, 0] : [0, 1];
+      state.integrations[1].siteId = 'site-home';
+      const reply = (live: Router['live'], names: Router['names']): Router => ({ live, names: hasNames ? names : [] });
+      if (arrival === 'back from before') await sync(first, reply([[HOME_IP, PRINTER]], [[PRINTER, 'printer', HOME_IP]]));
+      const known = arrival === 'from another address' || arrival === 'back from before';
+      const old = reply(
+        [[HOME_IP, LAPTOP], ...(known ? [['192.168.1.40', PRINTER] as [string, string]] : [])],
+        [[LAPTOP, 'laptop', HOME_IP], ...(known ? [[PRINTER, 'printer', '192.168.1.40'] as [string, string, string]] : [])],
+      );
+      await sync(first, old);
+      if (second !== first) await sync(second, old);
+      const id = alert(HOME_IP);
+
+      const gatewayId = second === 0 ? 'gw-a' : 'gw-b';
+      if (how === 'is removed' || how === 'is added again') await store.removeIntegration(gatewayId);
+      if (how === 'is set to mock') await store.updateIntegrationConfig(gatewayId, { mode: 'mock' });
+      vi.setSystemTime(Date.now() + minutes * 60_000);
+      if (how === 'fails to sync') {
+        gateways[1].mode = 'offline';
+        await store.syncIntegration('gw-b').catch(() => undefined);
+      }
+      const now: Router = arrival === 'as a new name entry'
+        ? { live: [], names: [[PRINTER, 'printer', HOME_IP]] }
+        : reply([[HOME_IP, PRINTER, 'STALE']], [[PRINTER, 'printer', HOME_IP]]);
+      // The gateway that was added again answers as the second one, under a new ID.
+      await sync(how === 'is added again' ? 1 : 0, now);
+
+      await expect(block(id)).rejects.toThrow('Bloqueio não aplicado');
+      expect(blocked()).toEqual([[], []]);
+      if (arrival === 'as a new stale row') {
+        const fresh = alert(HOME_IP, how === 'is added again' ? 'gw-b' : 'gw-a');
+        expect(incident(fresh)).not.toMatchObject({ deviceHostname: 'laptop' });
+        gateways[1].mode = 'online';
+        await block(fresh);
+        expect(blocked().flat()).toContain(HOME_IP);
+      }
+    },
+  );
+
+  it('ignores the name entries of a removed gateway', async () => {
+    const { store, state, sync, alert, block, blocked } = setup();
+    state.integrations[1].siteId = 'site-home';
+    const names: Router['names'] = [[LAPTOP, 'laptop', HOME_IP]];
+    await sync(0, { live: [[HOME_IP, LAPTOP]], names });
+    await sync(1, { live: [], names: [[LAPTOP, 'laptop', '192.168.1.30']] });
+    const id = alert(HOME_IP);
+    await expect(block(id)).rejects.toThrow('não confirma');
+    await store.removeIntegration('gw-b');
+    await sync(0, { live: [[HOME_IP, LAPTOP, 'STALE']], names });
+    await block(id);
+    expect(blocked()).toEqual([[HOME_IP], []]);
+  });
+
   it('takes a new address that the router only lists as stale', async () => {
     const { sync, devices } = setup();
     await sync(0, { live: [[HOME_IP, LAPTOP]], names: [[LAPTOP, 'laptop', HOME_IP]] });
