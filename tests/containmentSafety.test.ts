@@ -892,6 +892,56 @@ it.each(['site-home', 'site-b'])('isolates and releases only the device of the b
   expect(isolated()).toEqual([siteId === 'site-b' ? 'site-home' : 'site-b']);
 });
 
+it.each(['site-b', 'site-home'])('does not approve a block for an address that the device left (now in %s)', async (siteId) => {
+  const gateways = [newGateway(), network.add('openwrt', 'http://192.0.2.2')];
+  const siteB = { ...service('gw-b', 'openwrt-rpcd', 'http://192.0.2.2'), siteId: 'site-b' };
+  const store = startForNewBlock([OPENWRT, siteB], { level: 'L3' });
+  const discover = (site: string, ip: string) =>
+    store['upsertDiscoveredDevices'](
+      [{ hostname: 'laptop', ip, mac: 'AA:BB:CC:00:00:09', segment: 'lan', deviceType: 'iot' }],
+      site,
+    );
+  discover('site-home', '192.168.1.77');
+  const { correlatedIncidentId } = store.ingestEvent({
+    sourceIntegrationId: 'gw-a', eventType: 'ids.alert', severity: 'high', summary: 'x', payload: { srcIp: '192.168.1.77' },
+  });
+  const request = { incidentId: correlatedIncidentId!, policyId: 'pol-iot-quarantine', ttlSeconds: 60 };
+  const { execution } = await store.proposePolicyAction(request);
+  expect(execution.status).toBe('awaiting_approval');
+  discover(siteId, '10.0.0.20');
+
+  await expect(store.approveL3Execution(execution.id)).rejects.toThrow('10.0.0.20');
+  expect(gateways.flatMap((g) => g.nftRules ?? [])).toEqual([]);
+
+  const again = await store.proposePolicyAction(request);
+  await store.approveL3Execution(again.execution.id);
+  const blocked = gateways.map((g) => (g.nftRules ?? []).map((rule) => rule.ip));
+  expect(blocked).toEqual(siteId === 'site-b' ? [[], ['10.0.0.20']] : [['10.0.0.20'], []]);
+});
+
+it('keeps a device isolated when it returns to the site that blocks it', async () => {
+  newGateway();
+  const store = startForNewBlock([OPENWRT]);
+  const discover = (site: string, ip: string) =>
+    store['upsertDiscoveredDevices'](
+      [{ hostname: 'laptop', ip, mac: 'AA:BB:CC:00:00:09', segment: 'lan', deviceType: 'iot' }],
+      site,
+    );
+  const laptop = () => store.getState().devices.find((d) => d.hostname === 'laptop')!;
+  discover('site-home', '192.168.1.77');
+  const { correlatedIncidentId } = store.ingestEvent({
+    sourceIntegrationId: 'gw-a', eventType: 'ids.alert', severity: 'high', summary: 'x', payload: { srcIp: '192.168.1.77' },
+  });
+  await store.proposePolicyAction({ incidentId: correlatedIncidentId!, policyId: 'pol-iot-quarantine', ttlSeconds: 3600 });
+  expect(laptop().status).toBe('isolated');
+
+  discover('site-b', '10.0.0.20');
+  expect(laptop()).toMatchObject({ siteId: 'site-b', status: 'attention' });
+  store['state'].devices.find((d) => d.hostname === 'laptop')!.listedAt = {};
+  discover('site-home', '192.168.1.77');
+  expect(laptop()).toMatchObject({ siteId: 'site-home', status: 'isolated' });
+});
+
 describe('a manual DNS change', () => {
   const manual: Array<[string, (store: OpenShieldStore, listStatus: 'blocked' | 'allowed') => Promise<unknown>]> = [
     ['add', (store, listStatus) => store.addDnsInsight({ domain: DOMAIN.toUpperCase(), listStatus })],

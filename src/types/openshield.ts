@@ -85,6 +85,8 @@ export interface NetworkDevice {
   interfaceName: string;
   segment: string;
   siteId: string;
+  /** When discovery at each site last listed this device. */
+  listedAt?: Record<string, string>;
   riskScore: number;
   status: 'nominal' | 'attention' | 'isolated';
   lastSeenAt: string;

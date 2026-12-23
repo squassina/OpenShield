@@ -1,9 +1,11 @@
-import { expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { NetworkDevice, OpenShieldEventV1, WorkspaceState } from '../src/types/openshield.ts';
 import { SqlitePersistence } from '../server/persistence.ts';
 import { OpenShieldStore } from '../server/openshieldStore.ts';
 import { buildNetworkAnomalyAlerts } from '../src/lib/anomalyAlerts.ts';
 import { deriveDeviceHealth } from '../src/lib/deviceHealth.ts';
+
+afterEach(() => vi.useRealTimers());
 
 function createStore() {
   const persistence = new SqlitePersistence(':memory:');
@@ -349,4 +351,32 @@ it.each(['aa-bb-cc-00-00-09', 'aabb.cc00.0009', 'Não informado', '?'])('keeps o
   discover(store, 'site-home', 'laptop', '192.168.1.20', LAPTOP);
   discover(store, 'site-home', 'laptop', '192.168.1.20');
   expect(store.getState().devices).toHaveLength(1);
+});
+
+it('does not move a device back while its old router still lists it', () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { store } = createTwoSites();
+  const minutes = (n: number) => vi.setSystemTime(Date.now() + n * 60_000);
+  const home = () => discover(store, 'site-home', 'laptop', '192.168.1.20', LAPTOP);
+  const siteB = () => discover(store, 'site-b', 'laptop', '10.0.0.20', LAPTOP);
+  const place = () => store.getState().devices.map((d) => `${d.siteId} ${d.ip}`);
+
+  home();
+  minutes(1);
+  siteB();
+  for (let i = 0; i < 30; i += 1) {
+    minutes(1);
+    home();
+    expect(place()).toEqual(['site-b 10.0.0.20']);
+    siteB();
+  }
+  // Site B stops listing it, while the old router never stopped.
+  for (let i = 0; i < 16; i += 1) {
+    minutes(1);
+    home();
+  }
+  expect(place()).toEqual(['site-home 192.168.1.20']);
+  // It appears again at site B.
+  siteB();
+  expect(place()).toEqual(['site-b 10.0.0.20']);
 });

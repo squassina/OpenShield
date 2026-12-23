@@ -1404,10 +1404,24 @@ export class OpenShieldStore {
     }
   }
 
-  private moveDeviceToSite(device: NetworkDevice, siteId: string): void {
+  /**
+   * A router can still list a device that left. So a device moves only when it appears at another
+   * site, or when its own site no longer lists it.
+   */
+  private hasMovedToSite(device: NetworkDevice, siteId: string): boolean {
+    const intervalSeconds = this.state.context.periodicSync?.intervalSeconds || 60;
+    const recentMs = Math.max(15 * 60, 3 * intervalSeconds) * 1000;
+    const isListed = (site: string) => Date.now() - (Date.parse(device.listedAt?.[site] ?? '') || 0) < recentMs;
+    return !isListed(siteId) || !isListed(device.siteId);
+  }
+
+  private moveDeviceToSite(device: NetworkDevice, siteId: string, ip: string): void {
     device.siteId = siteId;
+    device.ip = ip;
     // A block at the old site does not contain the device at the new one.
     if (device.status === 'isolated') device.status = 'attention';
+    const isBlocked = this.listOutstandingBlocks({ ip }).some((e) => this.isBlockTarget(e, device));
+    if (isBlocked && device.deviceType !== 'router') device.status = 'isolated';
     for (const incident of this.state.incidents) {
       const isOpen = incident.status === 'open' || incident.status === 'investigating';
       // An incident with srcIp is about an external source, which stays where it was seen.
@@ -1437,13 +1451,17 @@ export class OpenShieldStore {
         );
 
       if (existing) {
+        const isElsewhere = existing.siteId !== siteId && hintMac !== '' && macKey(existing.mac) === hintMac;
+        const hasMoved = isElsewhere && this.hasMovedToSite(existing, siteId);
+        existing.listedAt = { ...existing.listedAt, [siteId]: nowIso };
+        if (isElsewhere && !hasMoved) continue;
+        if (hasMoved) this.moveDeviceToSite(existing, siteId, hint.ip);
         existing.lastSeenAt = nowIso;
         if (validHintMac && (!existing.mac || existing.mac === 'Não informado')) {
           existing.mac = validHintMac;
         }
         if (hint.ip && hintMac && macKey(existing.mac) === hintMac) {
           existing.ip = hint.ip;
-          if (existing.siteId !== siteId) this.moveDeviceToSite(existing, siteId);
         }
         if (
           hint.hostname &&
@@ -1477,6 +1495,7 @@ export class OpenShieldStore {
           hostname: hint.hostname,
           ip: hint.ip,
           mac: validHintMac || 'Não informado',
+          listedAt: { [siteId]: nowIso },
           vendor: hint.vendor || 'Descoberto via Rede',
           interfaceName: hint.interfaceName || 'br-lan',
           segment: hint.segment,
@@ -3544,6 +3563,12 @@ export class OpenShieldStore {
     }
 
     const inc = this.state.incidents.find((i) => i.id === exec.incidentId);
+    const currentIp = inc && isFirewallBlock(exec) ? this.resolveIncidentTargetIp(inc).targetIp : undefined;
+    if (currentIp && canonicalIp(currentIp) !== canonicalIp(exec.targetIp ?? '')) {
+      throw new Error(
+        `Bloqueio não aplicado: o alvo mudou de ${exec.targetIp} para ${currentIp}, e o endereço antigo pode ser de outro dispositivo. Proponha o bloqueio novamente.`,
+      );
+    }
     await this.applyBlock(exec, inc, inc?.siteId, `Aprovado por ${this.currentActor().actor}.`);
 
     this.addAudit({
