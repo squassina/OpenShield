@@ -911,6 +911,7 @@ it.each([
   const request = { incidentId: correlatedIncidentId!, policyId: 'pol-iot-quarantine', ttlSeconds: 60 };
   const { execution } = await store.proposePolicyAction(request);
   expect(execution.status).toBe('awaiting_approval');
+  vi.setSystemTime(Date.now() + 1000);
   discover(siteId, '10.0.0.20');
 
   await expect(store.approveL3Execution(execution.id)).rejects.toThrow('10.0.0.20');
@@ -961,6 +962,155 @@ it.each(['L2', 'L3'] as const)('does not block a device that took the address of
   if (pending) await expect(store.approveL3Execution(pending.id)).rejects.toThrow('laptop');
   await expect(store.proposePolicyAction(request)).rejects.toThrow('laptop');
   expect(gateway.nftRules ?? []).toEqual([]);
+});
+
+describe('a block of a device', () => {
+  const PHONE = 'AA:BB:CC:00:00:07';
+  const LAPTOP = 'AA:BB:CC:00:00:09';
+  const quarantine = (incidentId: string) => ({ incidentId, policyId: 'pol-iot-quarantine', ttlSeconds: 600 });
+
+  function setup(level: 'L2' | 'L3' = 'L2', hasGatewayB = true) {
+    const gateways = [newGateway(), network.add('openwrt', 'http://192.0.2.2')];
+    const siteB = { ...service('gw-b', 'openwrt-rpcd', 'http://192.0.2.2'), siteId: 'site-b' };
+    const store = startForNewBlock(hasGatewayB ? [OPENWRT, siteB] : [OPENWRT], { level });
+    const state = store['state'];
+    state.incidents = [];
+    state.routerAccessAttempts = [];
+    const discover = (hostname: string, mac: string, ip: string, siteId = 'site-home') => {
+      vi.setSystemTime(Date.now() + 1000);
+      store['upsertDiscoveredDevices']([{ hostname, ip, mac, segment: 'lan', deviceType: 'iot' }], siteId);
+    };
+    const alert = (eventType: 'ids.alert' | 'router.access_attempt', srcIp: string) => {
+      vi.setSystemTime(Date.now() + 1000);
+      const now = new Date().toISOString();
+      if (eventType === 'router.access_attempt') {
+        state.routerAccessAttempts = [{
+          id: 'try', sourceIntegrationId: 'gw-a', siteId: 'site-home', srcIp, service: 'ssh', attemptsCount: 9,
+          firstSeenAt: now, lastSeenAt: now, severity: 'high', status: 'observed', lastMessage: 'x', sampleLines: [],
+        }];
+      }
+      return store.ingestEvent({
+        sourceIntegrationId: 'gw-a', eventType, severity: 'high', summary: 'x', payload: { srcIp },
+      }).correlatedIncidentId!;
+    };
+    const blocked = () => gateways.map((g) => [...new Set((g.nftRules ?? []).map((rule) => rule.ip))]);
+    const device = (hostname: string) => store.getState().devices.find((d) => d.hostname === hostname)!;
+    const incident = (id: string) => store.getState().incidents.find((i) => i.id === id)!;
+    return { store, state, discover, alert, blocked, device, incident };
+  }
+
+  it.each(['L2', 'L3'] as const)('is refused when machines share its MAC, but the exact address can be blocked (%s)', async (level) => {
+    const { store, discover, alert, blocked, incident } = setup(level);
+    discover('tv', LAPTOP, '192.168.1.20');
+    discover('tv', LAPTOP, '192.168.1.21');
+    const id = alert('router.access_attempt', '192.168.1.21');
+    const pending = level === 'L3' ? (await store.proposePolicyAction(quarantine(id))).execution : undefined;
+    discover('tv', LAPTOP, '192.168.1.20');
+
+    if (pending) await expect(store.approveL3Execution(pending.id)).rejects.toThrow('192.168.1.21');
+    await expect(store.proposePolicyAction(quarantine(id))).rejects.toThrow('192.168.1.21');
+    expect(blocked()).toEqual([[], []]);
+    await store.blockRouterAccessAttempt('try', 600);
+    expect(blocked()).toEqual([['192.168.1.21'], []]);
+    expect(incident(id).status).toBe('contained');
+  });
+
+  it('is refused when one discovery lists several addresses for its MAC', async () => {
+    const { store, alert, blocked } = setup();
+    store['upsertDiscoveredDevices'](
+      ['192.168.1.21', '192.168.1.20'].map((ip) => ({ hostname: 'tv', ip, mac: LAPTOP, segment: 'lan', deviceType: 'iot' as const })),
+      'site-home',
+    );
+    // The record has only the last address, so this event does not name the device by itself.
+    const id = alert('ids.alert', '192.168.1.20');
+    store['state'].events = [];
+    await expect(store.proposePolicyAction(quarantine(id))).rejects.toThrow('192.168.1.21');
+    expect(blocked()).toEqual([[], []]);
+  });
+
+  it.each(['L2', 'L3'] as const)('is refused after its record is removed, if another device has the address (%s)', async (level) => {
+    const { store, discover, alert, blocked, device } = setup(level);
+    discover('phone', PHONE, '192.168.1.77');
+    const id = alert('ids.alert', '192.168.1.77');
+    const pending = level === 'L3' ? (await store.proposePolicyAction(quarantine(id))).execution : undefined;
+    discover('laptop', LAPTOP, '192.168.1.77');
+    store.removeDevice(device('phone').id);
+
+    if (pending) await expect(store.approveL3Execution(pending.id)).rejects.toThrow('laptop');
+    await expect(store.proposePolicyAction(quarantine(id))).rejects.toThrow('laptop');
+    expect(blocked()).toEqual([[], []]);
+  });
+
+  it.each(['by discovery', 'by hand'])('follows a contained device that moves (%s), and keeps the old rule', async (how) => {
+    const { store, state, discover, alert, blocked, device, incident } = setup();
+    discover('laptop', LAPTOP, '192.168.1.77');
+    discover('other', PHONE, '10.0.0.20');
+    const id = alert('ids.alert', '192.168.1.77');
+    const { execution } = await store.proposePolicyAction(quarantine(id));
+    // As saved by an older version.
+    delete state.executions.find((e) => e.id === execution.id)!.siteId;
+
+    if (how === 'by hand') store.updateDevice(device('laptop').id, { siteId: 'site-b', ip: '10.0.0.20' });
+    else discover('laptop', LAPTOP, '10.0.0.20', 'site-b');
+    expect(incident(id)).toMatchObject({ siteId: 'site-b', status: 'investigating' });
+    // The gateway of the old site must still restore its rule after a reboot.
+    const old = state.executions.find((e) => e.id === execution.id)!;
+    expect(['site-home', 'site-b'].map((site) => store['isBlockInSite'](old, site))).toEqual([true, false]);
+
+    await store.rollbackExecution(execution.id);
+    await store.proposePolicyAction(quarantine(id));
+    expect(blocked()).toEqual([[], ['10.0.0.20']]);
+    expect([device('laptop').status, device('other').status]).toEqual(['isolated', 'nominal']);
+  });
+
+  it('follows the device when a resolved incident is opened again', () => {
+    const { store, discover, alert, incident } = setup();
+    discover('laptop', LAPTOP, '192.168.1.77');
+    const id = alert('ids.alert', '192.168.1.77');
+    store.updateIncidentStatus(id, 'resolved');
+    discover('laptop', LAPTOP, '10.0.0.20', 'site-b');
+    expect(incident(id).siteId).toBe('site-home');
+    store.updateIncidentStatus(id, 'open');
+    expect(incident(id).siteId).toBe('site-b');
+  });
+
+  it.each([
+    ['another device took it', '192.168.1.80', 'site-home', true, false],
+    ['nobody has it', '192.168.1.80', 'site-home', false, false],
+    ['the device moved', '10.0.0.20', 'site-b', true, false],
+    ['the events are gone', '192.168.1.80', 'site-home', true, true],
+  ] as const)('from an old router attempt is refused when the address changed (%s)', async (_name, ip, siteId, isReused, isEvicted) => {
+    const { store, state, discover, alert, blocked, incident } = setup();
+    discover('phone', PHONE, '192.168.1.77');
+    const id = alert('router.access_attempt', '192.168.1.77');
+    discover('phone', PHONE, ip, siteId);
+    if (isReused) discover('laptop', LAPTOP, '192.168.1.77');
+    if (isEvicted) state.events = [];
+    await expect(store.blockRouterAccessAttempt('try', 600)).rejects.toThrow('phone');
+    expect(blocked()).toEqual([[], []]);
+    expect(incident(id).status).toBe('open');
+  });
+
+  it('from a router attempt still works for the device that has the address now', async () => {
+    const { store, discover, alert, blocked, device } = setup();
+    discover('phone', PHONE, '192.168.1.77');
+    discover('phone', PHONE, '192.168.1.80');
+    discover('laptop', LAPTOP, '192.168.1.77');
+    alert('router.access_attempt', '192.168.1.77');
+    await store.blockRouterAccessAttempt('try', 600);
+    expect(blocked()).toEqual([['192.168.1.77'], []]);
+    expect(device('laptop').status).toBe('isolated');
+  });
+
+  it('is refused in a site without a live gateway', async () => {
+    const { store, discover, alert, blocked, device } = setup('L2', false);
+    discover('laptop', LAPTOP, '192.168.1.77');
+    const id = alert('ids.alert', '192.168.1.77');
+    discover('laptop', LAPTOP, '10.0.0.20', 'site-b');
+    await expect(store.proposePolicyAction(quarantine(id))).rejects.toThrow('site-b');
+    expect(blocked()).toEqual([[], []]);
+    expect(device('laptop').status).not.toBe('isolated');
+  });
 });
 
 describe('a manual DNS change', () => {

@@ -87,6 +87,8 @@ export interface NetworkDevice {
   siteId: string;
   /** When discovery at each site last listed this device. */
   listedAt?: Record<string, string>;
+  /** The addresses that discovery listed for this device in the last days, by site. */
+  addresses?: Array<{ siteId: string; ip: string; firstAt: string; lastAt: string }>;
   riskScore: number;
   status: 'nominal' | 'attention' | 'isolated';
   lastSeenAt: string;
@@ -180,6 +182,8 @@ export interface GatewayEnforcementDetail {
 export interface ActionExecution {
   id: string;
   incidentId: string;
+  /** Where the block was applied. The incident can move to another site later. */
+  siteId?: string;
   policyId: string;
   targetLabel: string;
   targetDomain?: string;
