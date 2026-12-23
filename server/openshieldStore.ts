@@ -191,6 +191,8 @@ export class OpenShieldStore {
       const first = this.state.events.find((e) => e.eventId === incident.eventIds[0]);
       const source = first?.eventType === 'router.access_attempt' ? first.payload.srcIp : undefined;
       const device = this.state.devices.find((d) => d.id === incident.deviceId);
+      const address = first?.payload.srcIp ?? first?.payload.clientIp;
+      if (device && typeof address === 'string' && address.trim()) incident.lastSourceIp ??= canonicalIp(address);
       if (incident.srcIp || !device || typeof source !== 'string' || !source.trim()) continue;
       const srcIp = canonicalIp(source);
       if (srcIp !== canonicalIp(device.ip)) incident.srcIp = srcIp;
@@ -2619,6 +2621,9 @@ export class OpenShieldStore {
       throw new Error(`Dispositivo "${id}" não encontrado.`);
     }
     const [removed] = this.state.devices.splice(idx, 1);
+    for (const incident of this.state.incidents) {
+      if (incident.deviceId === id) incident.removedDeviceMac = macKey(removed.mac) || undefined;
+    }
     this.addAudit({
       eventType: 'device.removed',
       actor: this.currentActor().actor,
@@ -3513,8 +3518,17 @@ export class OpenShieldStore {
     return dnsMatch?.domain;
   }
 
+  /** The device of an incident, also after it was removed and discovered again. */
+  private findIncidentDevice(incident: Incident): NetworkDevice | undefined {
+    const mac = incident.removedDeviceMac;
+    return (
+      this.state.devices.find((d) => d.id === incident.deviceId) ??
+      (mac ? this.state.devices.find((d) => d.siteId === incident.siteId && macKey(d.mac) === mac) : undefined)
+    );
+  }
+
   private resolveIncidentTargetIp(incident: Incident): { targetIp?: string; targetSegment?: string } {
-    const dev = this.state.devices.find((d) => d.id === incident.deviceId);
+    const dev = this.findIncidentDevice(incident);
     // Only the first event names the source of the incident. Later ones may come from other addresses.
     const first = this.state.events.find((e) => e.eventId === incident.eventIds[0]);
     const firstSource = [
@@ -3527,7 +3541,7 @@ export class OpenShieldStore {
       incident.srcIp ??
       // Incidents saved by older versions have no srcIp.
       (incident.deviceId.startsWith('src-') ? incident.deviceId.slice(4) : undefined) ??
-      (dev?.ip || firstSource);
+      (dev?.ip || incident.lastSourceIp || firstSource);
     return { targetIp: target ? normalizeIpAddress(target) : undefined, targetSegment: dev?.segment };
   }
 
@@ -3535,7 +3549,7 @@ export class OpenShieldStore {
   private assertDeviceHoldsIp(incident: Incident, targetIp: string | undefined, siteId = incident.siteId): void {
     // An incident with a source address is about that address, not about a device.
     if (incident.srcIp || incident.deviceId.startsWith('src-') || !targetIp) return;
-    const device = this.state.devices.find((d) => d.id === incident.deviceId);
+    const device = this.findIncidentDevice(incident);
     const ip = canonicalIp(targetIp);
     const holder = this.state.devices.find((d) => d.siteId === siteId && canonicalIp(d.ip) === ip);
     if (holder && holder !== device) {
@@ -3547,10 +3561,17 @@ export class OpenShieldStore {
 
   /** Machines behind a repeater can share one MAC, and so one record. Its address may not be the attacker's. */
   private assertAddressNotShared(incident: Incident, targetIp: string | undefined): void {
-    const device = this.state.devices.find((d) => d.id === incident.deviceId);
+    const device = this.findIncidentDevice(incident);
     if (incident.srcIp || !device || !targetIp) return;
     const first = this.state.events.find((e) => e.eventId === incident.eventIds[0]);
-    const source = first?.payload.srcIp ?? first?.payload.clientIp;
+    const source = incident.lastSourceIp ?? first?.payload.srcIp ?? first?.payload.clientIp;
+    // The address history went away with the removed record, so only the address of the alert is certain.
+    const isNewRecord = device.id !== incident.deviceId;
+    if (isNewRecord && (typeof source !== 'string' || canonicalIp(source) !== canonicalIp(targetIp))) {
+      throw new Error(
+        `Bloqueio não aplicado: "${device.hostname}" foi removido e descoberto de novo com o endereço ${targetIp}, que não é o do alerta. Resolva este incidente e aguarde um novo alerta.`,
+      );
+    }
     const shared = this.addressesSharedWith(device, targetIp);
     if (typeof source === 'string' ? shared.includes(canonicalIp(source)) : shared.length > 0) {
       throw new Error(
@@ -3581,7 +3602,7 @@ export class OpenShieldStore {
     const ip = canonicalIp(attempt.srcIp);
     if (origin) {
       this.assertDeviceHoldsIp(origin, ip, attempt.siteId);
-      const device = this.state.devices.find((d) => d.id === origin.deviceId);
+      const device = this.findIncidentDevice(origin);
       if (origin.srcIp || !device) return;
       const hasIp = canonicalIp(device.ip) === ip || this.addressesSharedWith(device, device.ip).includes(ip);
       if (hasIp && (!attempt.siteId || device.siteId === attempt.siteId)) return;

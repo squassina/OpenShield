@@ -146,6 +146,10 @@ export interface Incident {
   deviceHostname: string;
   /** The source address, when it is not the address of the known device in `deviceId`. */
   srcIp?: string;
+  /** The address of the last alert from the known device in `deviceId`. Its event can leave the recent list. */
+  lastSourceIp?: string;
+  /** Set when the device is removed, to recognize it if it is discovered again under another ID. */
+  removedDeviceMac?: string;
   siteId: string;
   dataSource?: 'mock' | 'live';
   eventIds: string[];
