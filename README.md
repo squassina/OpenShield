@@ -429,6 +429,12 @@ Envie o token em `X-OpenShield-Ingest-Token` ou em `Authorization: Bearer <token
 
 As respostas de ingestão contêm apenas o resultado do processamento. **Mudança incompatível**: o campo `state` foi removido. Para ler o workspace, use `GET /api/v1/state` com uma sessão.
 
+### Limite de tentativas de login
+
+Após 10 falhas em 5 minutos, o OpenShield recusa novos logins do mesmo endereço IP com `429` (`TOO_MANY_ATTEMPTS`), mesmo com a senha correta, até o fim dos 5 minutos contados desde a primeira falha. Sessões abertas continuam funcionando. Reiniciar o OpenShield zera a contagem.
+
+Atrás de um proxy reverso, todos os acessos chegam com o IP do proxy e compartilham o mesmo limite.
+
 ### Requisições de outros sites
 
 Requisições de alteração em `/api` são recusadas com `403` (`CROSS_ORIGIN`) quando o cabeçalho `Origin` não corresponde ao `Host` nem a `APP_URL`. Scripts que não enviam `Origin` continuam funcionando.

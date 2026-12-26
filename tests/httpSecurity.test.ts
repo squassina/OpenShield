@@ -251,6 +251,33 @@ describe('initial setup', () => {
   });
 });
 
+describe('failed logins', () => {
+  let server: TestServer;
+  beforeAll(async () => {
+    server = await startTestServer({ OPENSHIELD_ADMIN_PASSWORD: PASSWORD });
+  });
+  afterAll(() => server.stop());
+
+  it('are limited, without ending open sessions or filling the audit trail', async () => {
+    const attempt = (password: string, headers: Headers = {}) =>
+      send(server, 'POST', '/api/v1/auth/login', { username: 'admin', password }, headers);
+    const session = await login(server, 'admin');
+    for (let i = 0; i < 9; i++) expect((await attempt('wrong')).status).toBe(401);
+    // A successful login does not start a new count
+    await login(server, 'admin');
+    expect((await attempt('wrong')).status).toBe(401);
+
+    const refused = await attempt(PASSWORD, { 'X-Forwarded-For': '198.51.100.9' });
+    expect(refused.status).toBe(429);
+    expect(refused.json.code).toBe('TOO_MANY_ATTEMPTS');
+    expect(refused.cookie).toBe('');
+    const audit = await send(server, 'GET', '/api/v1/audit?eventType=auth.login&outcome=denied', undefined, session);
+    expect(audit.status).toBe(200);
+    expect(audit.json.totalMatched).toBe(10);
+    expect(audit.json.entries[0].detail).toContain('bloqueadas temporariamente');
+  });
+});
+
 describe('manual close of a block', () => {
   let server: TestServer;
   let dir: string;

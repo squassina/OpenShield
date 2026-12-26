@@ -22,6 +22,7 @@ import type {
 import { AuthService } from './server/auth.ts';
 import { OpenShieldError } from './server/errors.ts';
 import { HostMetricsCollector } from './server/hostMetrics.ts';
+import { LoginLimiter } from './server/loginLimiter.ts';
 import { OpenShieldStore } from './server/openshieldStore.ts';
 import { parseProtectedIps } from './server/protectedAddresses.ts';
 import { hasValidIngestToken, isAllowedOrigin, isIngestTokenConfigured } from './server/requestGuards.ts';
@@ -39,6 +40,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 const store = openStore();
 const authService = new AuthService(store.getPersistence());
+const loginLimiter = new LoginLimiter();
 const hostMetrics = new HostMetricsCollector(store.getPersistence().getDbFilePath());
 
 /** Stops with a clear message when the database or the credentials key cannot be used. */
@@ -118,6 +120,18 @@ app.post('/api/v1/auth/setup', (req, res) => {
 });
 
 app.post('/api/v1/auth/login', (req, res) => {
+  // Not X-Forwarded-For, which any client can set
+  const address = req.socket.remoteAddress ?? '';
+  const waitSeconds = loginLimiter.retryAfterSeconds(address);
+  if (waitSeconds > 0) {
+    // Not audited, so repeated attempts cannot fill the audit trail
+    res.setHeader('Retry-After', String(waitSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas de login. Tente novamente em ${Math.ceil(waitSeconds / 60)} min.`,
+      code: 'TOO_MANY_ATTEMPTS',
+    });
+    return;
+  }
   try {
     const { username, password } = (req.body ?? {}) as { username?: string; password?: string };
     const user = authService.login(String(username ?? ''), String(password ?? ''));
@@ -143,6 +157,8 @@ app.post('/api/v1/auth/login', (req, res) => {
       },
     });
   } catch (err) {
+    loginLimiter.recordFailure(address);
+    const blocked = loginLimiter.retryAfterSeconds(address) > 0;
     const attempted = typeof req.body?.username === 'string' ? req.body.username : 'desconhecido';
     store.recordAuthEvent({
       eventType: 'auth.login',
@@ -150,7 +166,7 @@ app.post('/api/v1/auth/login', (req, res) => {
       role: 'anonymous',
       targetId: attempted,
       outcome: 'denied',
-      detail: `Tentativa de login rejeitada para "${attempted}".`,
+      detail: `Tentativa de login rejeitada para "${attempted}", a partir de ${address}.${blocked ? ' Novas tentativas desse endereço foram bloqueadas temporariamente.' : ''}`,
     });
     res.status(401).json({ error: err instanceof Error ? err.message : 'Credenciais inválidas.' });
   }
