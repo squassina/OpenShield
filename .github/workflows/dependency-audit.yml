@@ -1,0 +1,35 @@
+name: Dependency audit
+
+# Separate from the required "verify" check, so a new advisory does not block unrelated changes
+on:
+  pull_request:
+    branches: [main, master]
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fail on high or critical advisories
+        run: npm audit --audit-level=high
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fail on any known advisory
+        run: |
+          python3 -m pip install pip-audit
+          pip-audit -r node-fastapi/requirements.txt
