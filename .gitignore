@@ -17,3 +17,4 @@ __pycache__/
 
 # Local database: may hold network data and credentials
 .openshield-data/
+credentials.key

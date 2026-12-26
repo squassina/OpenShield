@@ -8,6 +8,7 @@ import type {
   SimulatedRole,
   WorkspaceState,
 } from '../src/types/openshield.ts';
+import { decryptSecret, encryptSecret, loadCredentialKey } from './credentialCipher.ts';
 
 export interface StoredCredential {
   integrationId: string;
@@ -19,6 +20,7 @@ export interface StoredCredential {
 export class SqlitePersistence {
   private db: DatabaseSync;
   private dbFilePath: string;
+  private credentialKey: Buffer;
 
   constructor(dbFilePath?: string) {
     const resolvedPath =
@@ -103,6 +105,50 @@ export class SqlitePersistence {
     } catch {
       // Ignore on virtual filesystems
     }
+
+    try {
+      this.credentialKey = this.openCredentials();
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
+  }
+
+  /**
+   * Schema version 1: credentials are encrypted. Version 2: no old plaintext is left in the file.
+   * Throws when a saved credential cannot be read, so a lost key is found at startup.
+   */
+  private openCredentials(): Buffer {
+    const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+    const rows = this.db
+      .prepare("SELECT integration_id, secret FROM service_credentials WHERE secret <> ''")
+      .all()
+      .map((row) => ({ id: String(row.integration_id), secret: String(row.secret) }));
+    const key = loadCredentialKey(this.dbFilePath, version < 1 || rows.length === 0);
+
+    if (version >= 1) {
+      for (const { id, secret } of rows) decryptSecret(key, id, secret);
+    } else {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const update = this.db.prepare('UPDATE service_credentials SET secret = ? WHERE integration_id = ?');
+        for (const { id, secret } of rows) update.run(encryptSecret(key, id, secret), id);
+        this.db.exec('PRAGMA user_version = 1; COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    if (version < 2) {
+      try {
+        // SQLite keeps replaced values in free pages and in the WAL until both are rewritten
+        this.db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA user_version = 2;');
+      } catch (err) {
+        console.warn('As credenciais foram cifradas, mas cópias antigas podem restar no banco. Nova tentativa no próximo início.', err);
+      }
+    }
+    return key;
   }
 
   setServiceCredential(integrationId: string, username: string, secret: string): void {
@@ -117,7 +163,12 @@ export class SqlitePersistence {
         secret = excluded.secret,
         updated_at = excluded.updated_at
     `);
-    stmt.run(integrationId, nextUser, nextSecret, new Date().toISOString());
+    stmt.run(
+      integrationId,
+      nextUser,
+      encryptSecret(this.credentialKey, integrationId, nextSecret),
+      new Date().toISOString(),
+    );
   }
 
   getServiceCredential(integrationId: string): StoredCredential | null {
@@ -128,7 +179,7 @@ export class SqlitePersistence {
     return {
       integrationId: String(row.integration_id),
       username: String(row.username ?? ''),
-      secret: String(row.secret ?? ''),
+      secret: decryptSecret(this.credentialKey, integrationId, String(row.secret ?? '')),
       updatedAt: String(row.updated_at),
     };
   }

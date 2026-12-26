@@ -37,9 +37,19 @@ try {
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
-const store = new OpenShieldStore();
+const store = openStore();
 const authService = new AuthService(store.getPersistence());
 const hostMetrics = new HostMetricsCollector(store.getPersistence().getDbFilePath());
+
+/** Stops with a clear message when the database or the credentials key cannot be used. */
+function openStore(): OpenShieldStore {
+  try {
+    return new OpenShieldStore();
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  }
+}
 
 /** Replies with the error's own status and code, or with the route's fallback for other errors. */
 function sendError(res: express.Response, err: unknown, fallbackStatus: number, fallbackMessage: string): void {
