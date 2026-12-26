@@ -970,6 +970,11 @@ export class OpenShieldStore {
     );
   }
 
+  /** True while a rule may be being added to or removed from a device. */
+  hasDeviceWorkInFlight(): boolean {
+    return this.periodicSyncInFlight || this.appliesInFlight.size > 0 || this.removalsInFlight.size > 0;
+  }
+
   private isApplying(executionId: string): boolean {
     return [...this.appliesInFlight].some((apply) => apply.executionId === executionId);
   }
