@@ -105,7 +105,7 @@ docker run -d \
 ### Opção 2 — Instalação Manual (Node.js)
 
 - **Node.js `>= 22.0.0`** (utiliza o módulo nativo `node:sqlite` para persistência local, sem precisar instalar banco de dados externo).
-- **npm** (ou **bun**) para instalar as dependências.
+- **npm** para instalar as dependências.
 
 1. Instale as dependências:
 

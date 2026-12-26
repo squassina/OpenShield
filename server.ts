@@ -1,6 +1,6 @@
 import dotenv from 'dotenv';
 import express from 'express';
-import { createServer } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import path from 'node:path';
 import type {
   AiSensitivityConfig,
@@ -297,7 +297,7 @@ app.delete('/api/v1/auth/users/:username', (req, res) => {
 });
 
 // Tick TTL expirations every second
-setInterval(() => {
+const ticker = setInterval(() => {
   store.tickTimers();
 }, 1000);
 
@@ -333,6 +333,8 @@ app.get('/api/v1/state', (_req, res) => {
 });
 
 // Server-Sent Events stream for real-time TTL, sync & outbox updates
+const openStreams = new Set<express.Response>();
+
 app.get('/api/v1/stream', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -343,6 +345,7 @@ app.get('/api/v1/stream', (req, res) => {
     res.write(`data: ${JSON.stringify(store.getState())}\n\n`);
   };
 
+  openStreams.add(res);
   sendState();
   const unsubscribe = store.subscribe(sendState);
   const keepAlive = setInterval(() => {
@@ -350,6 +353,7 @@ app.get('/api/v1/stream', (req, res) => {
   }, 15000);
 
   req.on('close', () => {
+    openStreams.delete(res);
     clearInterval(keepAlive);
     unsubscribe();
   });
@@ -925,6 +929,26 @@ app.get('/api/v1/audit', (req, res) => {
   res.json(result);
 });
 
+/** Finishes open requests and device changes before exiting, so that no block is left half applied. */
+async function shutDown(httpServer: Server): Promise<void> {
+  clearInterval(ticker);
+  // Docker kills the process after 10 seconds. The next start recovers whatever is unfinished.
+  setTimeout(() => {
+    console.error('Shutdown timed out with work still in progress.');
+    process.exit(1);
+  }, 8000);
+  let listening = true;
+  httpServer.close(() => {
+    listening = false;
+  });
+  for (const stream of openStreams) stream.end();
+  while (listening || store.hasDeviceWorkInFlight()) {
+    httpServer.closeIdleConnections();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  process.exit(0);
+}
+
 function startServer() {
   const httpServer = createServer(app);
 
@@ -969,6 +993,8 @@ function startServer() {
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
+    // Only in production: in development, Vite's open sockets would delay every Ctrl+C.
+    for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => void shutDown(httpServer));
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {

@@ -10,6 +10,8 @@ const SERVER_ENTRY = path.resolve(import.meta.dirname, '../../server.ts');
 export interface TestServer {
   url: string;
   stop: () => Promise<void>;
+  /** Asks the server to stop, as Docker does, and returns its exit code (null if the signal killed it). */
+  terminate: () => Promise<number | null>;
 }
 
 export async function findFreePort(): Promise<number> {
@@ -48,11 +50,17 @@ export async function startTestServer(env: Record<string, string> = {}): Promise
     fs.rmSync(dir, { recursive: true, force: true });
   };
 
+  const terminate = async () => {
+    child.kill('SIGTERM');
+    await exited;
+    return child.exitCode;
+  };
+
   const url = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline && child.exitCode === null) {
     const ready = await fetch(`${url}/api/health`).then((res) => res.ok, () => false);
-    if (ready) return { url, stop };
+    if (ready) return { url, stop, terminate };
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   await stop();
