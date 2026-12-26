@@ -251,6 +251,65 @@ describe('initial setup', () => {
   });
 });
 
+describe('webhook URLs', () => {
+  const HOST = 'https://hooks.slack.test';
+  const URL_WITH_TOKEN = `${HOST}/services/webhook-token`;
+  let server: TestServer;
+  let admin: Headers;
+  let auditor: Headers;
+  beforeAll(async () => {
+    server = await startTestServer({ OPENSHIELD_ADMIN_PASSWORD: PASSWORD });
+    admin = await login(server, 'admin');
+    await send(server, 'POST', '/api/v1/auth/users', { username: 'auditor', role: 'auditor', password: PASSWORD }, admin);
+    auditor = await login(server, 'auditor');
+    const added = await send(
+      server, 'POST', '/api/v1/notifications', { name: 'Slack', type: 'webhook', target: URL_WITH_TOKEN }, admin,
+    );
+    expect(added.status).toBeLessThan(300);
+  });
+  afterAll(() => server?.stop());
+
+  /** Opens the live stream, and returns a function that waits for its next state. */
+  async function openStream(headers: Headers) {
+    const controller = new AbortController();
+    const res = await fetch(`${server.url}/api/v1/stream`, { headers, signal: controller.signal });
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    const next = async (): Promise<WorkspaceState> => {
+      while (!buffer.includes('\n\n')) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('The stream ended.');
+        buffer += value;
+      }
+      const end = buffer.indexOf('\n\n');
+      const message = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      return message.startsWith('data: ') ? JSON.parse(message.slice(6)) : next();
+    };
+    return { next, close: () => controller.abort() };
+  }
+
+  it('are complete for an administrator, and only the server for an auditor', async () => {
+    const target = async (headers: Headers) =>
+      (await send(server, 'GET', '/api/v1/state', undefined, headers)).json.notifications[0].target;
+    expect(await target(admin)).toBe(URL_WITH_TOKEN);
+    expect(await target(auditor)).toBe(HOST);
+  });
+
+  it('stay hidden in live updates that another user causes', async () => {
+    const streams = [await openStream(auditor), await openStream(admin)];
+    try {
+      const read = () => Promise.all(streams.map(async (s) => (await s.next()).notifications?.[0]));
+      expect((await read()).map((dest) => dest?.target)).toEqual([HOST, URL_WITH_TOKEN]);
+      const { id } = (await send(server, 'GET', '/api/v1/state', undefined, admin)).json.notifications[0];
+      await send(server, 'PATCH', `/api/v1/notifications/${id}`, { name: 'Renamed' }, admin);
+      expect(await read()).toMatchObject([{ name: 'Renamed', target: HOST }, { name: 'Renamed', target: URL_WITH_TOKEN }]);
+    } finally {
+      streams.forEach((stream) => stream.close());
+    }
+  });
+});
+
 describe('failed logins', () => {
   let server: TestServer;
   beforeAll(async () => {

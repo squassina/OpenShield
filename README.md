@@ -200,7 +200,7 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
   No Docker Compose, use `docker compose run --rm openshield-frontend node -e "..." /app/.openshield-data/openshield.sqlite3`, com o mesmo código entre aspas.
 
 - **Atualização**: as credenciais e URLs de webhook já salvas são cifradas no primeiro início, e os registros de auditoria passam a mostrar só o servidor do webhook. Se `OPENSHIELD_SESSION_SECRET` estiver vazio, todos precisam entrar de novo. Versões anteriores não conseguem ler o banco atualizado. Backups antigos do banco ainda contêm senhas, URLs de webhook e o segredo de sessão em texto puro: apague-os ou troque as senhas e os webhooks.
-- As URLs de webhook também são cifradas no banco, mas o painel as mostra a qualquer usuário com acesso.
+- As URLs de webhook também são cifradas no banco. O painel mostra a URL completa a Operadores e Administradores, e só o servidor a Auditores. Sem login, qualquer pessoa com acesso ao painel vê a URL completa.
 - Continuam sem cifra: nomes de usuário, inclusive a API Key do OPNsense, salva nesse campo.
 
 ---
