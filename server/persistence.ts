@@ -8,7 +8,11 @@ import type {
   SimulatedRole,
   WorkspaceState,
 } from '../src/types/openshield.ts';
-import { decryptSecret, encryptSecret, loadCredentialKey } from './credentialCipher.ts';
+import { decryptSecret, deriveSessionSecret, encryptSecret, loadCredentialKey } from './credentialCipher.ts';
+import { publicTarget } from './credentials.ts';
+
+/** Webhook URLs are kept with the credentials, under this prefix and the ID of the destination. */
+const WEBHOOK_URL = 'notif-url:';
 
 export interface StoredCredential {
   integrationId: string;
@@ -93,11 +97,6 @@ export class SqlitePersistence {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-
-      CREATE TABLE IF NOT EXISTS auth_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
     `);
 
     try {
@@ -108,18 +107,35 @@ export class SqlitePersistence {
 
     try {
       this.credentialKey = this.openCredentials();
+      this.removeOtherPlaintext();
     } catch (err) {
       this.db.close();
       throw err;
     }
   }
 
+  private schemaVersion(): number {
+    return Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+  }
+
+  /** Runs a schema change and records its version, or changes nothing. */
+  private upgradeTo(version: number, change: () => void): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      change();
+      this.db.exec(`PRAGMA user_version = ${version}; COMMIT`);
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   /**
-   * Schema version 1: credentials are encrypted. Version 2: no old plaintext is left in the file.
+   * Schema version 1: credentials are encrypted.
    * Throws when a saved credential cannot be read, so a lost key is found at startup.
    */
   private openCredentials(): Buffer {
-    const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+    const version = this.schemaVersion();
     const rows = this.db
       .prepare("SELECT integration_id, secret FROM service_credentials WHERE secret <> ''")
       .all()
@@ -129,26 +145,48 @@ export class SqlitePersistence {
     if (version >= 1) {
       for (const { id, secret } of rows) decryptSecret(key, id, secret);
     } else {
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
+      this.upgradeTo(1, () => {
         const update = this.db.prepare('UPDATE service_credentials SET secret = ? WHERE integration_id = ?');
         for (const { id, secret } of rows) update.run(encryptSecret(key, id, secret), id);
-        this.db.exec('PRAGMA user_version = 1; COMMIT');
-      } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
-      }
+      });
+    }
+    return key;
+  }
+
+  /**
+   * Version 3: no webhook URL outside the credentials, and no stored session secret.
+   * Version 4: no old plaintext is left in the file. Version 2 did this for the credentials only.
+   */
+  private removeOtherPlaintext(): void {
+    if (this.schemaVersion() < 3) {
+      this.upgradeTo(3, () => {
+        this.db.exec('DROP TABLE IF EXISTS auth_meta');
+        const redact = (detail: string) =>
+          detail.replace(/\(webhook -> (.*)\) configurado/, (_match, target: string) =>
+            `(webhook -> ${publicTarget({ type: 'webhook', target })}) configurado`,
+          );
+        const update = this.db.prepare('UPDATE audit_trail SET detail = ? WHERE seq = ?');
+        for (const row of this.db
+          .prepare("SELECT seq, detail FROM audit_trail WHERE event_type = 'notification.added'")
+          .all()) {
+          update.run(redact(String(row.detail)), Number(row.seq));
+        }
+        const state = this.loadSnapshot();
+        if (state) {
+          for (const entry of state.auditLog ?? []) entry.detail = redact(entry.detail);
+          this.saveSnapshot(state);
+        }
+      });
     }
 
-    if (version < 2) {
+    if (this.schemaVersion() < 4) {
       try {
         // SQLite keeps replaced values in free pages and in the WAL until both are rewritten
-        this.db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA user_version = 2;');
+        this.db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA user_version = 4;');
       } catch (err) {
         console.warn('As credenciais foram cifradas, mas cópias antigas podem restar no banco. Nova tentativa no próximo início.', err);
       }
     }
-    return key;
   }
 
   setServiceCredential(integrationId: string, username: string, secret: string): void {
@@ -206,14 +244,26 @@ export class SqlitePersistence {
     if (!row || typeof row.payload !== 'string') {
       return null;
     }
+    let state: WorkspaceState;
     try {
-      return JSON.parse(row.payload) as WorkspaceState;
+      state = JSON.parse(row.payload) as WorkspaceState;
     } catch {
       return null;
     }
+    for (const dest of state.notifications ?? []) {
+      if (dest.type !== 'webhook') continue;
+      dest.target = this.getServiceCredential(WEBHOOK_URL + dest.id)?.secret || dest.target;
+    }
+    return state;
   }
 
   saveSnapshot(state: WorkspaceState): void {
+    const webhooks = new Map(
+      (state.notifications ?? []).filter((d) => d.type === 'webhook').map((d) => [WEBHOOK_URL + d.id, d.target]),
+    );
+    for (const [id, url] of webhooks) {
+      if (this.getServiceCredential(id)?.secret !== url) this.setServiceCredential(id, '', url);
+    }
     const stmt = this.db.prepare(`
       INSERT INTO workspace_snapshot (id, payload, updated_at)
       VALUES (?, ?, ?)
@@ -221,7 +271,17 @@ export class SqlitePersistence {
         payload = excluded.payload,
         updated_at = excluded.updated_at
     `);
-    stmt.run('primary', JSON.stringify(state), new Date().toISOString());
+    const payload = {
+      ...state,
+      notifications: state.notifications?.map((dest) => ({ ...dest, target: publicTarget(dest) })),
+    };
+    stmt.run('primary', JSON.stringify(payload), new Date().toISOString());
+
+    // Last, so an interrupted save never loses a URL that the saved snapshot needs
+    for (const row of this.db.prepare('SELECT integration_id FROM service_credentials').all()) {
+      const id = String(row.integration_id);
+      if (id.startsWith(WEBHOOK_URL) && !webhooks.has(id)) this.deleteServiceCredential(id);
+    }
   }
 
   hasEventId(eventId: string): boolean {
@@ -415,17 +475,8 @@ export class SqlitePersistence {
     };
   }
 
-  getOrCreateAuthSigningSecret(generatedSecret: string): string {
-    const existing = this.db
-      .prepare('SELECT value FROM auth_meta WHERE key = ?')
-      .get('session_signing_secret');
-    if (existing && typeof existing.value === 'string' && existing.value.length >= 32) {
-      return existing.value;
-    }
-    this.db
-      .prepare('INSERT OR REPLACE INTO auth_meta (key, value) VALUES (?, ?)')
-      .run('session_signing_secret', generatedSecret);
-    return generatedSecret;
+  getSessionSecret(): string {
+    return deriveSessionSecret(this.credentialKey);
   }
 
   countAuthUsers(): number {

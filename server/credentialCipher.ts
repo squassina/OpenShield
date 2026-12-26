@@ -36,6 +36,11 @@ export function loadCredentialKey(dbFilePath: string, mayCreate: boolean): Buffe
   return key;
 }
 
+/** Signs sessions without storing another secret. A new credentials key ends every session. */
+export function deriveSessionSecret(key: Buffer): string {
+  return Buffer.from(crypto.hkdfSync('sha256', key, '', 'openshield-session', 32)).toString('hex');
+}
+
 /** `integrationId` is authenticated, so a value copied to another service cannot be read there. */
 export function encryptSecret(key: Buffer, integrationId: string, secret: string): string {
   if (secret === '') return '';

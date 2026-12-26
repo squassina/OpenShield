@@ -52,7 +52,7 @@ export class AuthService {
     this.signingSecret =
       envSecret && envSecret.length >= 16
         ? envSecret
-        : this.persistence.getOrCreateAuthSigningSecret(crypto.randomBytes(32).toString('hex'));
+        : this.persistence.getSessionSecret();
   }
 
   private sign(payload: SessionPayload): string {
