@@ -71,7 +71,7 @@ import { correlateEventIntoIncidents } from './correlator.ts';
 import { OpenShieldError } from './errors.ts';
 import { buildSanitizedContext, runSanitizedCloudInvestigation } from './geminiSanitizer.ts';
 import { deliverNotification, type AlertDispatchPayload } from './notifier.ts';
-import { isSameAlertDestination, isSameDestination, resolveCredential, type Credential } from './credentials.ts';
+import { isSameAlertDestination, isSameDestination, publicTarget, resolveCredential, type Credential } from './credentials.ts';
 import { SqlitePersistence } from './persistence.ts';
 import { assertNotProtected } from './protectedAddresses.ts';
 
@@ -4132,7 +4132,7 @@ export class OpenShieldStore {
       role: this.currentActor().role,
       targetId: id,
       outcome: 'success',
-      detail: `Destino de alerta "${name}" (${input.type} -> ${target}) configurado para severidade >= ${dest.minSeverity}.`,
+      detail: `Destino de alerta "${name}" (${input.type} -> ${publicTarget(dest)}) configurado para severidade >= ${dest.minSeverity}.`,
     });
     this.notify();
     return this.getState();

@@ -149,7 +149,7 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 | `OPENSHIELD_AUTH_REQUIRED` | Exige login mesmo antes de existir um administrador | `false` |
 | `OPENSHIELD_ADMIN_USERNAME` | Usuário do administrador definido no ambiente | `admin` |
 | `OPENSHIELD_ADMIN_PASSWORD` | Senha do administrador definido no ambiente | Opcional. Quando definida, o login é exigido e a configuração inicial pela UI é recusada |
-| `OPENSHIELD_SESSION_SECRET` | Segredo que assina as sessões (mínimo de 16 caracteres) | Gerado e salvo no SQLite quando vazio |
+| `OPENSHIELD_SESSION_SECRET` | Segredo que assina as sessões (mínimo de 16 caracteres) | Derivado da chave das credenciais quando vazio |
 | `OPENSHIELD_CREDENTIALS_KEY` | Chave que cifra as credenciais salvas na UI (32 bytes em Base64) | Opcional. Veja [Chave das credenciais](#chave-das-credenciais) |
 | `OPENSHIELD_INGEST_TOKEN` | Token para envio de eventos e logs | Opcional. Veja [Acesso à ingestão](#acesso-à-ingestão) |
 | `OPENSHIELD_PROTECTED_IPS` | IPs que nunca podem ser bloqueados, separados por vírgula | Vazio. No Docker, inclua o IP do host na LAN. Uma entrada inválida impede a inicialização. Veja [Endereços protegidos](#endereços-protegidos) |
@@ -191,7 +191,7 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 
 - Sem configuração, o OpenShield cria a chave em `credentials.key`, na mesma pasta do banco. Isso protege uma cópia isolada do banco, mas **não** uma cópia da pasta ou do volume inteiro, nem um host invadido.
 - Para guardar a chave fora do volume, defina `OPENSHIELD_CREDENTIALS_KEY` antes de salvar credenciais. Gere o valor com `openssl rand -base64 32`. Se já houver credenciais salvas, use o conteúdo de `credentials.key`; depois de confirmar que o OpenShield inicia, guarde uma cópia segura e remova o arquivo.
-- Faça backup da chave separado do banco. Se as credenciais salvas não puderem ser lidas com a chave atual, o OpenShield não inicia. Sem a chave original, elas não podem ser recuperadas. Com o OpenShield parado, este comando apaga **todas** as credenciais salvas, para cadastrá-las de novo:
+- Faça backup da chave separado do banco. Se as credenciais salvas não puderem ser lidas com a chave atual, o OpenShield não inicia. Sem a chave original, elas não podem ser recuperadas. Com o OpenShield parado, este comando apaga **todas** as credenciais e URLs de webhook salvas, para cadastrá-las de novo:
 
   ```bash
   node -e "new (require('node:sqlite').DatabaseSync)(process.argv[1]).exec('DELETE FROM service_credentials')" .openshield-data/openshield.sqlite3
@@ -199,8 +199,9 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 
   No Docker Compose, use `docker compose run --rm openshield-frontend node -e "..." /app/.openshield-data/openshield.sqlite3`, com o mesmo código entre aspas.
 
-- **Atualização**: as credenciais já salvas são cifradas no primeiro início. Versões anteriores não conseguem ler o banco atualizado. Backups antigos do banco ainda contêm as senhas em texto puro: apague-os ou troque as senhas.
-- Continuam sem cifra: nomes de usuário (inclusive a API Key do OPNsense, salva nesse campo), URLs de webhook e o segredo de sessão gerado automaticamente.
+- **Atualização**: as credenciais e URLs de webhook já salvas são cifradas no primeiro início, e os registros de auditoria passam a mostrar só o servidor do webhook. Se `OPENSHIELD_SESSION_SECRET` estiver vazio, todos precisam entrar de novo. Versões anteriores não conseguem ler o banco atualizado. Backups antigos do banco ainda contêm senhas, URLs de webhook e o segredo de sessão em texto puro: apague-os ou troque as senhas e os webhooks.
+- As URLs de webhook também são cifradas no banco, mas o painel as mostra a qualquer usuário com acesso.
+- Continuam sem cifra: nomes de usuário, inclusive a API Key do OPNsense, salva nesse campo.
 
 ---
 

@@ -9,6 +9,11 @@ function originOf(url: string): string | null {
   }
 }
 
+/** The target without a webhook's path and query, which can hold a token (Slack, Discord). */
+export function publicTarget(dest: Pick<NotificationDestination, 'type' | 'target'>): string {
+  return dest.type === 'webhook' ? (originOf(dest.target) ?? '') : dest.target;
+}
+
 /** True when both URLs reach the same protocol, host and port. */
 export function isSameDestination(a: string, b: string): boolean {
   const origin = originOf(a);

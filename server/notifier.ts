@@ -5,6 +5,7 @@ import type {
   NotificationTriggerEvent,
 } from '../src/types/openshield.ts';
 import { fetchWithoutRedirect } from './adapters/httpClient.ts';
+import { publicTarget } from './credentials.ts';
 
 export interface AlertDispatchPayload {
   trigger: NotificationTriggerEvent;
@@ -144,7 +145,7 @@ async function deliverWebhook(
       err instanceof Error && err.name === 'AbortError'
         ? 'Timeout de 6s atingido ao conectar ao Webhook.'
         : err instanceof Error
-          ? err.message
+          ? err.message.replaceAll(url, publicTarget(destination))
           : 'Falha de rede ao enviar Webhook.';
     return { status: 'failed', message: reason };
   } finally {
