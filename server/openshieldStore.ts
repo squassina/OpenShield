@@ -250,9 +250,11 @@ export class OpenShieldStore {
   }
 
   subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
+    // Keeps the subscriber's own role. Without this, it would run with the role of whoever made the change.
+    const bound = AsyncLocalStorage.bind(listener);
+    this.listeners.add(bound);
     return () => {
-      this.listeners.delete(listener);
+      this.listeners.delete(bound);
     };
   }
 
@@ -282,10 +284,12 @@ export class OpenShieldStore {
         usernameHint: credential.username || adapter.usernameHint,
       };
     });
+    const isAuditor = this.currentActor().role === 'auditor';
     cloned.notifications = (cloned.notifications ?? []).map((dest) => {
       const stored = this.persistence.getServiceCredential(`notif:${dest.id}`);
       return {
         ...dest,
+        target: isAuditor ? publicTarget(dest) : dest.target,
         hasSecret: Boolean(stored?.secret),
         usernameHint: stored?.username || dest.usernameHint,
       };
