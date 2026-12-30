@@ -37,6 +37,9 @@ jobs:
 
       - name: Build site
         run: npm run build -- --base=/OpenShield/
+
+      - name: Add the read-only demo data
+        run: node scripts/build-demo.ts
   
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

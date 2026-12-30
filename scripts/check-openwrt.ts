@@ -1,6 +1,6 @@
 /**
  * Checks live firewall blocks against a real OpenWrt in a disposable QEMU VM.
- * Usage: npm run check:openwrt [-- <OpenWrt version>]. See "Verificação com OpenWrt real" in README.md.
+ * Usage: npm run check:openwrt [-- <OpenWrt version>]. See "Verificação com OpenWrt real" in docs/MANUAL.md.
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -129,10 +129,10 @@ const rulesOnRouter = async () => ({
 const NO_RULES = { nft: '', fw4: '', uci: '' };
 
 async function prepareRouter(): Promise<void> {
-  // The permissions come from the README, so this also checks the instructions given to users.
-  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
-  const acl = [...readme.matchAll(/```json\n([^]*?)```/g)].find((block) => block[1].includes('"openshield-fw"'));
-  assert(acl, 'README.md must contain the openshield-fw permissions');
+  // The permissions come from the manual, so this also checks the instructions given to users.
+  const manual = fs.readFileSync(path.join(ROOT, 'docs/MANUAL.md'), 'utf8');
+  const acl = [...manual.matchAll(/```json\n([^]*?)```/g)].find((block) => block[1].includes('"openshield-fw"'));
+  assert(acl, 'docs/MANUAL.md must contain the openshield-fw permissions');
   await onRouter('dmesg -n 1');
   await onRouter(`echo '${JSON.stringify(JSON.parse(acl[1]))}' > /usr/share/rpcd/acl.d/openshield-fw.json`);
   await onRouter('uci set rpcd.openshield=login');

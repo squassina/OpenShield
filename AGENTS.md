@@ -17,7 +17,7 @@
 - `specs/` — one directory per feature (`001-harden-security-containment/`, `002-anti-slop-branches-b-c/`); each holds spec/plan/tasks.
 - `node-fastapi/` — Python companion node (`app.py` + `tests/`).
 - `scripts/` — one-off verified checks (e.g. `check-openwrt.ts`).
-- `docs/agents/` — issue tracker, triage labels, domain docs (see below).
+- `docs/MANUAL.md` — installation and operation manual, in Portuguese. `scripts/check-openwrt.ts` reads the router permissions from it.
 - Canonical roadmap: `PLAN.md` (live). `specs/*/plan.md` are historical feature records.
 
 ## Feature map (screens & flows, team vocabulary)
