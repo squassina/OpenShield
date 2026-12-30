@@ -5,7 +5,7 @@ import type {
   IntegrationAdapter,
   OpenShieldEventV1,
 } from '../../src/types/openshield.ts';
-import { boundedFetchJson } from './httpClient.ts';
+import { boundedFetchJson, boundedFetchText } from './httpClient.ts';
 
 export interface ClientQueryStats {
   ip?: string;
@@ -23,27 +23,46 @@ export interface DnsSyncResult {
 
 const IPV4_SIMPLE_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
-async function resolvePiholeHeaders(baseUrl: string, password?: string): Promise<Record<string, string>> {
-  if (!password) return {};
+/** Logs in to Pi-hole, runs the task and always logs out, because Pi-hole allows only a few open sessions. */
+async function withPiholeSession<T>(
+  name: string,
+  baseUrl: string,
+  password: string | undefined,
+  task: (headers: Record<string, string>) => Promise<T>,
+): Promise<T> {
+  if (!password) return task({});
 
-  // Attempt Pi-hole v6 session authentication (/api/auth), fallback to direct SID header
+  // Read as text, because a server without this route can answer with an HTML page.
+  const login = await boundedFetchText(`${baseUrl}/api/auth`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+    timeoutMs: 4000,
+  });
+  if (login.status === 404) return task({ 'X-FTL-SID': password });
+
+  let reply: {
+    session?: { sid?: string | null; valid?: boolean; message?: string | null };
+    error?: { message?: string };
+  } | null = null;
   try {
-    const authRes = await boundedFetchJson<{ session?: { sid?: string; valid?: boolean } }>(
-      `${baseUrl}/api/auth`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ password }),
-        timeoutMs: 4000,
-      },
-    );
-    if (authRes.ok && authRes.data.session?.sid) {
-      return { 'X-FTL-SID': authRes.data.session.sid };
-    }
+    reply = JSON.parse(login.text);
   } catch {
-    // Fallback to direct SID/token header if /api/auth is not exposed
+    // Reported below as a refused login.
   }
+  if (!login.ok || !reply?.session?.valid) {
+    const reason = reply?.error?.message ?? reply?.session?.message ?? 'resposta inválida';
+    throw new Error(`${name} recusou o login (HTTP ${login.status}): ${reason}.`);
+  }
+  // A Pi-hole without a password accepts the login but opens no session.
+  if (!reply.session.sid) return task({});
 
-  return { 'X-FTL-SID': password };
+  const headers = { 'X-FTL-SID': reply.session.sid };
+  try {
+    return await task(headers);
+  } finally {
+    await boundedFetchText(`${baseUrl}/api/auth`, { method: 'DELETE', headers, timeoutMs: 2000 }).catch(() => undefined);
+  }
 }
 
 export async function syncPiholeLive(
@@ -52,13 +71,22 @@ export async function syncPiholeLive(
   adapterName: string,
   credentials?: { secret?: string },
 ): Promise<DnsSyncResult> {
-  const baseUrl = (endpointUrl || process.env.OPENSHIELD_PIHOLE_URL || '').replace(/\/api.*$/, '');
+  const baseUrl = dnsBaseUrl('pihole-v6', endpointUrl);
   if (!baseUrl) {
     throw new Error(`URL do servidor ${adapterName} não configurada.`);
   }
 
-  const headers = await resolvePiholeHeaders(baseUrl, credentials?.secret);
+  return withPiholeSession(adapterName, baseUrl, credentials?.secret, (headers) =>
+    readPiholeQueries(baseUrl, integrationId, adapterName, headers),
+  );
+}
 
+async function readPiholeQueries(
+  baseUrl: string,
+  integrationId: string,
+  adapterName: string,
+  headers: Record<string, string>,
+): Promise<DnsSyncResult> {
   const statsRes = await boundedFetchJson<Record<string, unknown>>(
     `${baseUrl}/api/stats/summary`,
     { headers, timeoutMs: 5000 },
@@ -225,7 +253,8 @@ export async function syncAdguardLive(
   for (const entry of entries) {
     const domain = String(entry.question?.name ?? '').trim().toLowerCase();
     if (!domain) continue;
-    const isBlocked = String(entry.reason ?? '').toLowerCase().includes('filtered');
+    // Allowed queries have reasons such as NotFilteredNotFound.
+    const isBlocked = String(entry.reason ?? '').startsWith('Filtered');
     const rawClient = String(entry.client ?? '').trim();
     const clientIp = IPV4_SIMPLE_REGEX.test(rawClient) ? rawClient : undefined;
     const clientName =
@@ -572,11 +601,15 @@ interface DnsRuleClient {
   read: () => Promise<DnsDomainRules>;
   add: (list?: DnsRuleList) => Promise<void>;
   remove: (list?: DnsRuleList) => Promise<void>;
-  close?: () => Promise<unknown>;
 }
 
-async function openPiholeRules(name: string, baseUrl: string, domain: string, credentials: DnsCredentials): Promise<DnsRuleClient> {
-  const headers = await resolvePiholeHeaders(baseUrl, credentials.secret);
+function openPiholeRules(
+  name: string,
+  baseUrl: string,
+  domain: string,
+  _credentials: DnsCredentials,
+  headers: Record<string, string>,
+): DnsRuleClient {
   const list = async (type: 'deny' | 'allow') => {
     const res = await boundedFetchJson<{ domains?: Array<{ domain?: string; enabled?: boolean }> }>(
       `${baseUrl}/api/domains/${type}/exact/${encodeURIComponent(domain)}`,
@@ -613,8 +646,6 @@ async function openPiholeRules(name: string, baseUrl: string, domain: string, cr
       );
       if (!res.ok) throw new Error(`${name} recusou a remoção da regra DNS (HTTP ${res.status}).`);
     },
-    // Pi-hole allows few open sessions, and a removal can be retried for hours.
-    close: () => boundedFetchJson(`${baseUrl}/api/auth`, { method: 'DELETE', headers, timeoutMs: 2000 }),
   };
 }
 
@@ -676,7 +707,13 @@ function openTechnitiumRules(name: string, baseUrl: string, domain: string, cred
 
 const DNS_RULE_CLIENTS: Record<
   string,
-  (name: string, baseUrl: string, domain: string, credentials: DnsCredentials) => DnsRuleClient | Promise<DnsRuleClient>
+  (
+    name: string,
+    baseUrl: string,
+    domain: string,
+    credentials: DnsCredentials,
+    piholeHeaders: Record<string, string>,
+  ) => DnsRuleClient
 > = {
   'pihole-v6': openPiholeRules,
   'adguard-home': openAdguardRules,
@@ -695,13 +732,10 @@ function withDnsRules<T>(
   task: (rules: DnsRuleClient) => Promise<T>,
 ): Promise<T> {
   const baseUrl = dnsBaseUrl(server.kind, server.liveEndpointUrl);
-  return runOnDnsServer(baseUrl, async () => {
-    const rules = await DNS_RULE_CLIENTS[server.kind](server.name, baseUrl, domain.trim().toLowerCase(), credentials);
-    try {
-      return await task(rules);
-    } finally {
-      await rules.close?.().catch(() => undefined);
-    }
+  return runOnDnsServer(baseUrl, () => {
+    const run = (piholeHeaders: Record<string, string>) =>
+      task(DNS_RULE_CLIENTS[server.kind](server.name, baseUrl, domain.trim().toLowerCase(), credentials, piholeHeaders));
+    return server.kind === 'pihole-v6' ? withPiholeSession(server.name, baseUrl, credentials.secret, run) : run({});
   });
 }
 
