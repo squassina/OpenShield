@@ -38,11 +38,17 @@ export class FakeGateway {
   alias = new Set<string>();
   /** Pi-hole exact rules by `deny/<domain>` or `allow/<domain>`. */
   piholeRules = new Map<string, { enabled: boolean; comment: string }>();
+  /** Open Pi-hole sessions. Like a real Pi-hole, it allows 16 and refuses requests without one. */
+  piholeSessions = new Set<string>();
+  piholePassword = 'secret';
+  piholeQueries: unknown[] = [];
   adguardRules: string[] = [];
+  adguardQueries: unknown[] = [];
   technitiumBlocked = new Set<string>();
   technitiumAllowed = new Set<string>();
 
   private nextHandle = 1;
+  private nextSession = 1;
   readonly kind: FakeKind;
 
   constructor(kind: FakeKind) {
@@ -62,7 +68,7 @@ export class FakeGateway {
     if (this.mode === 'offline') throw new TypeError('fetch failed');
 
     const forced = this.override?.(path, method, body);
-    const reply: Reply = forced ?? this[this.kind](method, url, body);
+    const reply: Reply = forced ?? this[this.kind](method, url, body, new Headers(init.headers));
     call.write = reply.write ?? false;
     if (call.write && this.mode === 'timeout_after_apply') throw timeout();
 
@@ -156,8 +162,26 @@ export class FakeGateway {
     }
   }
 
-  private pihole(method: string, url: URL, body: any): Reply {
-    if (url.pathname === '/api/auth') return { json: { session: { valid: true, sid: 'fake-sid' } } };
+  private pihole(method: string, url: URL, body: any, headers: Headers): Reply {
+    const sid = headers.get('x-ftl-sid') ?? '';
+    if (url.pathname === '/api/auth' && method === 'POST') {
+      if (body.password !== this.piholePassword) {
+        return { status: 401, json: { session: { valid: false, sid: null, message: 'password incorrect' } } };
+      }
+      if (this.piholeSessions.size >= 16) {
+        return { status: 429, json: { error: { key: 'api_seats_exceeded', message: 'API seats exceeded' } } };
+      }
+      const newSid = `sid-${this.nextSession++}`;
+      this.piholeSessions.add(newSid);
+      return { json: { session: { valid: true, sid: newSid } } };
+    }
+    if (!this.piholeSessions.has(sid)) return { status: 401, json: { error: { key: 'unauthorized' } } };
+    if (url.pathname === '/api/auth') {
+      this.piholeSessions.delete(sid);
+      return { status: 204 };
+    }
+    if (url.pathname === '/api/stats/summary') return { json: { queries: { total: 2, blocked: 1 } } };
+    if (url.pathname === '/api/queries') return { json: { queries: this.piholeQueries } };
     const match = url.pathname.match(/^\/api\/domains\/(deny|allow)\/exact(?:\/(.+))?$/);
     if (!match) return { status: 404 };
     const type = match[1];
@@ -178,6 +202,8 @@ export class FakeGateway {
   }
 
   private adguard(_method: string, url: URL, body: any): Reply {
+    if (url.pathname === '/control/status') return { json: { running: true, version: 'v0' } };
+    if (url.pathname === '/control/querylog') return { json: { data: this.adguardQueries } };
     if (url.pathname === '/control/filtering/status') return { json: { enabled: true, user_rules: this.adguardRules } };
     if (url.pathname === '/control/filtering/set_rules') {
       this.adguardRules = body.rules;
