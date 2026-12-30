@@ -12,7 +12,7 @@
 ## Repo layout
 
 - `src/` — React frontend (views in `src/components/`, pure logic in `src/lib/`, types in `src/types/`, i18n locales in `src/i18n/locales/`).
-- `server/` — backend: Express routes in `server.ts`, store in `server/openshieldStore.ts`, adapters in `server/adapters/`, persistence (SQLite) in `server/persistence.ts`, error codes in `server/errors.ts`.
+- `server/` — backend: Express routes in `server.ts`, store in `server/openshieldStore.ts` with one layer per area in `server/store/` (each extends the one before: core, notifications, blocks, devices, events, sync, integrations, dns, incidents, workspace), adapters in `server/adapters/`, persistence (SQLite) in `server/persistence.ts`, error codes in `server/errors.ts`.
 - `tests/` — Vitest unit/integration tests; `tests/helpers/` has shared fakes (`fakeGateways`, `testServer`).
 - `specs/` — one directory per feature (`001-harden-security-containment/`, `002-anti-slop-branches-b-c/`); each holds spec/plan/tasks.
 - `node-fastapi/` — Python companion node (`app.py` + `tests/`).
