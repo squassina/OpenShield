@@ -78,3 +78,7 @@ npm run check:openwrt   # blocks and rollback on a real OpenWrt in a virtual mac
 ```
 
 CI also runs the Python tests. See the [roadmap](PLAN.md) and the [design notes](specs/).
+
+## License
+
+Copyright (C) 2026 Ricardo Squassina Lee. OpenShield is under the [GNU AGPL v3](LICENSE): if you change it and offer it to others over a network, you must share your source code too.
