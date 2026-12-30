@@ -13,7 +13,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  # Per branch, so that the build of a pull request never cancels a deploy.
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
