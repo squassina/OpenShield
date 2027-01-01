@@ -1,4 +1,5 @@
 import type { IntegrationAdapter, ServiceProviderMode, WorkspaceState } from '../../src/types/openshield.ts';
+import { gatewayStatusRequest } from '../adapters/firewallAdapter.ts';
 import { boundedFetchJson } from '../adapters/httpClient.ts';
 import { isSameDestination } from '../credentials.ts';
 import { SECRET_FIELD_PATTERN } from './shared.ts';
@@ -217,7 +218,11 @@ export abstract class IntegrationStore extends SyncStore {
 
     const startedAt = Date.now();
     try {
-      const res = await boundedFetchJson(url, { timeoutMs: adapter.timeoutMs || 5000 });
+      const request =
+        adapter.kind === 'mikrotik-rest' || adapter.kind === 'opnsense-api'
+          ? gatewayStatusRequest(adapter.kind, url, moved ? {} : this.getCredential(adapter))
+          : { url, headers: undefined };
+      const res = await boundedFetchJson(request.url, { headers: request.headers, timeoutMs: adapter.timeoutMs || 5000 });
       const latencyMs = Math.max(1, Date.now() - startedAt);
       if (!res.ok) {
         if (moved) {
@@ -323,7 +328,7 @@ export abstract class IntegrationStore extends SyncStore {
     const capabilities: IntegrationAdapter['capabilities'] =
       input.kind === 'pihole-v6' || input.kind === 'adguard-home' || input.kind === 'technitium-dns'
         ? ['health_check', 'read_events', 'read_configuration', 'write_configuration']
-        : input.kind === 'openwrt-rpcd' || input.kind === 'opnsense-api'
+        : input.kind === 'openwrt-rpcd' || input.kind === 'opnsense-api' || input.kind === 'mikrotik-rest'
           ? ['discover', 'health_check', 'read_events', 'execute_action', 'verify_action']
           : input.domain === 'gateway'
             ? ['discover', 'health_check']
@@ -340,7 +345,8 @@ export abstract class IntegrationStore extends SyncStore {
 
     const descriptionMap: Record<string, string> = {
       'openwrt-rpcd': 'Conector de gateway OpenWrt fora do caminho de pacotes (rpcd/ubus ou Node FastAPI).',
-      'opnsense-api': 'Firewall/roteador OPNsense ou pfSense com monitoramento de perímetro e regras via API.',
+      'opnsense-api': 'Firewall/roteador OPNsense com monitoramento de perímetro e regras via API.',
+      'mikrotik-rest': 'Roteador MikroTik (RouterOS v7) com bloqueios de firewall via API REST.',
       'wireguard-vpn': 'VPN WireGuard (wg-easy / Tailscale) para acompanhamento de túneis e peers remotos.',
       'nginx-proxy-manager': 'Proxy reverso local com gerenciamento de certificados TLS e acesso interno.',
       'pihole-v6': 'Servidor Pi-hole para telemetria DNS, bloqueio de rastreadores e sincronização de listas.',

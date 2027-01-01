@@ -119,8 +119,16 @@ describe('firewallAdapter', () => {
         });
       }
 
-      opnsensePaths.push(new URL(url).pathname);
-      return new Response(JSON.stringify({ status: 'done' }), { status: 200 });
+      const { pathname } = new URL(url);
+      opnsensePaths.push(pathname);
+      if (pathname.endsWith('/search_rule')) {
+        const rule = { enabled: '1', action: 'block', ipprotocol: 'inet', source_net: 'openshield_blocked', destination_net: 'any' };
+        return new Response(JSON.stringify({ rows: [rule] }), { status: 200 });
+      }
+      if (pathname.includes('/list/')) {
+        return new Response(JSON.stringify({ total: 1, rows: [{ ip: '203.0.113.99' }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ status: pathname.endsWith('/apply') ? 'OK' : 'done' }), { status: 200 });
     }) as typeof fetch;
 
     const integrations = [makeOpenWrtAdapter('gw-owrt'), makeOpnsenseAdapter('gw-opn')];
@@ -214,6 +222,232 @@ describe('firewallAdapter', () => {
     expect(activeExecution.reconciledAt).toBeTruthy();
     expect(activeExecution.ruleRef).toContain('#19');
     expect(activeExecution.gatewayResults?.[0].status).toBe('reconciled');
+  });
+});
+
+describe('OPNsense block', () => {
+  const IP = '203.0.113.7';
+  let opnsense: FakeGateway;
+  beforeEach(() => {
+    const network = new FakeNetwork();
+    opnsense = network.add('opnsense', 'https://192.168.1.254');
+    vi.stubGlobal('fetch', network.fetch);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const apply = async (targetIp = IP) =>
+    (
+      await applyFirewallRuleLive(
+        [makeOpnsenseAdapter()],
+        { executionId: 'act-1', targetIp, actionType: 'nftables_temp_drop' },
+        () => ({ username: 'user', secret: 'secret' }),
+      )
+    )[0];
+
+  it('ends the open connections of the address', async () => {
+    expect(await apply()).toMatchObject({ status: 'applied', warning: undefined });
+    expect(opnsense.killedStates).toEqual([IP]);
+  });
+
+  it.each([
+    ['is missing', undefined],
+    ['is disabled', { enabled: '0' }],
+    ['lets traffic pass', { action: 'pass' }],
+    ['lets a later rule decide', { quick: '0' }],
+    ['is an older floating rule that lets a later rule decide', { quick: undefined, floating: 'yes' }],
+    ['covers only outgoing traffic', { direction: 'out' }],
+    ['covers only IPv6', { ipprotocol: 'inet6' }],
+    ['covers only one protocol', { protocol: 'TCP' }],
+    ['covers only one destination', { destination_net: '192.0.2.1' }],
+    ['covers every other address', { source_not: '1' }],
+    ['works only at some hours', { sched: 'office' }],
+    ['covers only marked packets', { tagged: 'guest' }],
+    ['covers only one type of service', { tos: 'lowdelay' }],
+    ['covers only one priority', { prio: '0' }],
+    ['uses a similar alias', { source_net: 'openshield_blocked_old' }],
+  ])('fails without a change when the rule %s', async (_name, change) => {
+    opnsense.opnsenseRules = change ? [{ ...opnsense.opnsenseRules[0], ...change }] : [];
+    expect(await apply()).toMatchObject({ status: 'failed', detail: expect.stringContaining('Crie a regra') });
+    expect(opnsense.writes).toEqual([]);
+  });
+
+  it('accepts an older rule, which has no protocol field, only for its IP version', async () => {
+    const { protocol: _protocol, ...older } = opnsense.opnsenseRules[0];
+    opnsense.opnsenseRules = [{ ...older, ipprotocol: 'inet', legacy: true }];
+    expect((await apply()).status).toBe('applied');
+    expect((await apply('2001:db8::1')).status).toBe('failed');
+  });
+
+  it('accepts the display names that versions before 26.7 use for older rules', async () => {
+    const { protocol: _protocol, quick: _quick, ...older } = opnsense.opnsenseRules[0];
+    opnsense.opnsenseRules = [{ ...older, action: 'Block', ipprotocol: 'IPv4', legacy: true }];
+    expect((await apply()).status).toBe('applied');
+    expect((await apply('2001:db8::1')).status).toBe('failed');
+    opnsense.opnsenseRules = [{ ...older, action: 'Reject', ipprotocol: '', legacy: true }];
+    expect((await apply('2001:db8::1')).status).toBe('applied');
+    opnsense.opnsenseRules = [{ ...older, action: 'Block', ipprotocol: '', source_not: true, legacy: true }];
+    expect((await apply()).status).toBe('failed');
+  });
+
+  it('ends only the open connections of an IPv6 address, or warns', async () => {
+    const other = { id: 'b/1', ip: '2001:db8::2' };
+    const states = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `a${i}/1`, ip: '2001:db8::1' }));
+    opnsense.opnsenseStates = [...states(2), other];
+    expect(await apply('2001:db8::1')).toMatchObject({ status: 'applied', warning: undefined });
+    expect(opnsense.opnsenseStates).toEqual([other]);
+    expect(opnsense.killedStates).toEqual([]);
+
+    opnsense.opnsenseStates = states(101);
+    expect((await apply('2001:db8::1')).warning).toContain('conexões restantes: 1');
+    opnsense.override = (path) => (path.endsWith('/query_states') ? { status: 403, json: {} } : undefined);
+    expect((await apply('2001:db8::1')).warning).toMatch(/HTTP 403.*Show States/);
+  });
+
+  it.each([
+    { status: 500, json: {} },
+    { json: { status: 'failed' } },
+    { json: [] },
+  ])('fails when the filter was not reloaded: %j', async (reply) => {
+    opnsense.override = (path) => (path.endsWith('/filter/apply') ? reply : undefined);
+    expect(await apply()).toMatchObject({ status: 'failed', detail: expect.stringContaining('não recarregou o filtro') });
+  });
+
+  it('fails when the rules cannot be read, or the address is not in the alias afterwards', async () => {
+    opnsense.override = (path) => (path.endsWith('/search_rule') ? { status: 403, json: {} } : undefined);
+    expect((await apply()).status).toBe('failed');
+    opnsense.override = (path) => (path.includes('/add/') ? { json: { status: 'done' } } : undefined);
+    expect((await apply()).status).toBe('failed');
+  });
+
+  it('keeps the block, with a warning, when open connections cannot be ended', async () => {
+    opnsense.override = (path) => (path.endsWith('/kill_states') ? { status: 403, json: {} } : undefined);
+    expect(await apply()).toMatchObject({ status: 'applied', warning: expect.stringMatching(/Conexões já abertas.*HTTP 403.*Show States/) });
+    expect([...opnsense.alias]).toEqual([IP]);
+    opnsense.override = (path) => (path.endsWith('/kill_states') ? { json: { result: 'failed' } } : undefined);
+    const { warning } = await apply();
+    expect(warning).toContain('resposta "failed"');
+    expect(warning).not.toContain('permissão');
+  });
+
+  it('keeps the warning when a sync restores the block', async () => {
+    opnsense.override = (path) => (path.endsWith('/kill_states') ? { status: 403, json: {} } : undefined);
+    const execution = {
+      id: 'act-1', targetIp: IP, status: 'verified', enforcementMode: 'live', actionType: 'nftables_temp_drop',
+      verificationDetail: 'Inicial', gatewayResults: [{ gatewayId: 'gw-opn-1', status: 'applied' }],
+    } as unknown as ActionExecution;
+    await reconcileGatewayFirewallRulesLive(makeOpnsenseAdapter(), [execution], () => ({ username: 'user', secret: 'secret' }));
+    expect(execution.verificationDetail).toContain('Atenção: Conexões já abertas');
+    expect(execution.gatewayResults?.[0]).toMatchObject({ status: 'reconciled', warning: expect.stringContaining('Conexões') });
+  });
+});
+
+describe('MikroTik block', () => {
+  const IP = '203.0.113.7';
+  const gateway = { ...makeOpnsenseAdapter('gw-mkt'), kind: 'mikrotik-rest', liveEndpointUrl: 'https://192.168.88.1/webfig/' };
+  const credentials = () => ({ username: 'user', secret: 'secret' });
+  let mikrotik: FakeGateway;
+  beforeEach(() => {
+    const network = new FakeNetwork();
+    mikrotik = network.add('mikrotik', 'https://192.168.88.1');
+    vi.stubGlobal('fetch', network.fetch);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const apply = async (targetIp = IP, executionId = 'act-1') =>
+    (await applyFirewallRuleLive([gateway], { executionId, targetIp, actionType: 'nftables_temp_drop' }, credentials))[0];
+  const remove = async (targetIp = IP) =>
+    (
+      await rollbackFirewallRuleLive(
+        [gateway],
+        {
+          executionId: 'act-1',
+          targetIp,
+          gatewayResults: [{ gatewayId: 'gw-mkt', gatewayName: 'gw-mkt', enforcementMode: 'live', status: 'applied', detail: '' }],
+        },
+        credentials,
+      )
+    )[0];
+
+  it('goes before the rules of the owner, and removes only its own rule', async () => {
+    mikrotik.mikrotikRules.ip.push({ '.id': '*2', action: 'accept', comment: 'owner' });
+    expect(await apply()).toMatchObject({ status: 'applied', ruleRef: 'mikrotik:ip/firewall/raw:*A1' });
+    expect((await apply('203.0.113.8', 'act-10')).status).toBe('applied');
+    expect(mikrotik.mikrotikRules.ip).toMatchObject([
+      { dynamic: 'true' },
+      { comment: 'openshield_act-10' },
+      { comment: 'openshield_act-1', chain: 'prerouting', 'src-address': IP, action: 'drop' },
+      { comment: 'owner' },
+    ]);
+    expect((await remove()).status).toBe('rolled_back');
+    expect(mikrotik.mikrotikRules.ip.map((rule) => rule.comment)).toEqual([undefined, 'openshield_act-10', 'owner']);
+    expect((await remove()).status).toBe('rolled_back');
+  });
+
+  it('uses the IPv6 table for an IPv6 address', async () => {
+    expect((await apply('2001:db8::1')).status).toBe('applied');
+    expect(mikrotik.mikrotikRules.ipv6).toHaveLength(1);
+    expect((await remove('2001:db8::1')).status).toBe('rolled_back');
+    expect(mikrotik.mikrotikRules.ipv6).toEqual([]);
+  });
+
+  it('does not confirm a lost reply, and then removes the rule it left', async () => {
+    mikrotik.mode = 'timeout_after_apply';
+    expect((await apply()).status).toBe('failed');
+    expect(mikrotik.mikrotikRules.ip).toHaveLength(2);
+    expect((await remove()).status).toBe('failed');
+    mikrotik.mode = 'online';
+    expect((await remove()).status).toBe('rolled_back');
+    expect(mikrotik.mikrotikRules.ip).toHaveLength(1);
+  });
+
+  it('tries once more when the first rule was deleted after it was listed', async () => {
+    mikrotik.mikrotikRules.ip.push({ '.id': '*2', action: 'accept', comment: 'owner' });
+    const listed = (times: number) => {
+      mikrotik.calls = [];
+      mikrotik.override = (_path, method) =>
+        method === 'GET' && mikrotik.calls.length <= times ? { json: [{ '.id': '*gone' }] } : undefined;
+    };
+    listed(1);
+    expect((await apply()).status).toBe('applied');
+    expect(mikrotik.mikrotikRules.ip.map((rule) => rule.comment)).toEqual([undefined, 'openshield_act-1', 'owner']);
+    listed(3);
+    expect(await apply(IP, 'act-2')).toMatchObject({ status: 'failed', detail: expect.stringContaining('place-before') });
+    expect(mikrotik.calls.filter((call) => call.method === 'PUT')).toHaveLength(2);
+  });
+
+  it('names the policies when the router refuses, and does not confirm an inactive rule', async () => {
+    mikrotik.override = (_path, method) => (method === 'PUT' ? { status: 500, json: { detail: 'not allowed (9)' } } : undefined);
+    expect(await apply()).toMatchObject({ status: 'failed', detail: expect.stringContaining('read, write, api e rest-api') });
+    mikrotik.override = (_path, method) => (method === 'GET' ? { json: [{ '.id': '*9', invalid: 'true' }] } : undefined);
+    expect((await apply()).status).toBe('failed');
+    mikrotik.override = undefined;
+  });
+
+  it('restores a rule that is missing or disabled, and leaves an active one alone', async () => {
+    await apply();
+    const execution = {
+      id: 'act-1', targetIp: IP, status: 'verified', enforcementMode: 'live', actionType: 'nftables_temp_drop',
+      gatewayResults: [{ gatewayId: 'gw-mkt', status: 'applied' }],
+    } as unknown as ActionExecution;
+    const reconcile = async () =>
+      (await reconcileGatewayFirewallRulesLive(gateway, [execution], credentials)).reappliedExecutionIds;
+    expect(await reconcile()).toEqual([]);
+    mikrotik.mikrotikRules.ip[1].disabled = 'true';
+    expect(await reconcile()).toEqual(['act-1']);
+    mikrotik.mikrotikRules.ip = [];
+    expect(await reconcile()).toEqual(['act-1']);
+  });
+
+  it('restores the other blocks when the rules of one cannot be read', async () => {
+    mikrotik.override = (path) => (path.includes('/ipv6/') ? { status: 400, json: { detail: 'no such command' } } : undefined);
+    const executions = [['act-6', '2001:db8::1'], ['act-4', IP]].map(([id, targetIp]) => ({
+      id, targetIp, status: 'verified', enforcementMode: 'live', actionType: 'nftables_temp_drop',
+      gatewayResults: [{ gatewayId: 'gw-mkt', status: 'applied' }],
+    })) as unknown as ActionExecution[];
+    const summary = await reconcileGatewayFirewallRulesLive(gateway, executions, credentials);
+    expect(summary.reappliedExecutionIds).toEqual(['act-4']);
+    expect(summary.errors).toEqual([expect.stringMatching(/^act-6 .*no such command/)]);
+    expect(executions[0].gatewayResults?.[0].status).toBe('applied');
   });
 });
 

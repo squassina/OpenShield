@@ -64,13 +64,15 @@ This runs TypeScript validation, the Vitest suite and the Vite production build.
 python3 -m unittest discover -s node-fastapi/tests -v
 ```
 
-The CI workflow runs the JavaScript checks and Python tests. A live OpenWrt integration check is also available:
+The CI workflow runs the JavaScript checks and Python tests. Live OpenWrt, OPNsense and MikroTik integration checks are also available:
 
 ```bash
 npm run check:openwrt
+npm run check:opnsense
+npm run check:mikrotik
 ```
 
-That check requires the QEMU environment described by the script and the OpenWrt test setup; it is not a substitute for validation on physical hardware.
+They require QEMU, as described in the [operations manual](MANUAL.md); they are not a substitute for validation on physical hardware.
 
 ## Contribution expectations
 

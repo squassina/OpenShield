@@ -1,8 +1,8 @@
 /**
- * In-memory OpenWrt, OPNsense, Pi-hole, AdGuard Home and Technitium behind a fake `fetch`.
+ * In-memory OpenWrt, OPNsense, MikroTik, Pi-hole, AdGuard Home and Technitium behind a fake `fetch`.
  * Hosts that were not added are refused, so a test can never reach a real network.
  */
-export type FakeKind = 'openwrt' | 'opnsense' | 'pihole' | 'adguard' | 'technitium';
+export type FakeKind = 'openwrt' | 'opnsense' | 'mikrotik' | 'pihole' | 'adguard' | 'technitium';
 
 /** `timeout_after_apply`: reads work, but a change is applied and its reply is lost. */
 export type FakeMode = 'online' | 'offline' | 'timeout_after_apply';
@@ -36,6 +36,19 @@ export class FakeGateway {
   fw4Sections = new Set<string>();
   /** OPNsense alias `openshield_blocked`. */
   alias = new Set<string>();
+  /** OPNsense rules, as `search_rule` of version 26.7 returns them. */
+  opnsenseRules: Array<Record<string, unknown>> = [
+    {
+      enabled: '1', action: 'block', quick: '1', direction: 'in', ipprotocol: 'inet46', protocol: 'any',
+      source_net: 'openshield_blocked', source_not: '0', destination_net: 'any',
+    },
+  ];
+  /** Open IPv6 connections on OPNsense. */
+  opnsenseStates: Array<{ id: string; ip: string }> = [];
+  /** Filters for which OPNsense ended open connections. Like the real one, it removes the colons. */
+  killedStates: string[] = [];
+  /** MikroTik raw rules in order, by IP version. The first IPv4 rule is the one that RouterOS adds for FastTrack. */
+  mikrotikRules: Record<'ip' | 'ipv6', Array<Record<string, string>>> = { ip: [{ '.id': '*1', dynamic: 'true' }], ipv6: [] };
   /** Pi-hole exact rules by `deny/<domain>` or `allow/<domain>`. */
   piholeRules = new Map<string, { enabled: boolean; comment: string }>();
   /** Open Pi-hole sessions. Like a real Pi-hole, it allows 16 and refuses requests without one. */
@@ -146,6 +159,11 @@ export class FakeGateway {
   }
 
   private opnsense(_method: string, url: URL, body: any): Reply {
+    const [, stateId] = url.pathname.match(/^\/api\/diagnostics\/firewall\/del_state\/(.+)$/) ?? [];
+    if (stateId) {
+      this.opnsenseStates = this.opnsenseStates.filter((state) => state.id !== stateId);
+      return { json: { result: 'killed 1 states' } };
+    }
     switch (url.pathname) {
       case '/api/firewall/alias_util/add/openshield_blocked':
         this.alias.add(body.address);
@@ -156,10 +174,42 @@ export class FakeGateway {
       case '/api/firewall/alias_util/list/openshield_blocked':
         return { json: { total: this.alias.size, rows: [...this.alias].map((ip) => ({ ip })) } };
       case '/api/firewall/filter/apply':
-        return { json: { status: 'OK' } };
+        return { json: { status: 'OK\n\n' } };
+      case '/api/firewall/filter/search_rule':
+        return { json: { total: this.opnsenseRules.length, rows: this.opnsenseRules } };
+      case '/api/diagnostics/firewall/query_states': {
+        const states = this.opnsenseStates.filter((state) => state.ip === body.searchPhrase);
+        return { json: { total: states.length, rows: states.slice(0, body.rowCount) } };
+      }
+      case '/api/diagnostics/firewall/kill_states':
+        this.killedStates.push(body.filter.replaceAll(':', ''));
+        return { json: { result: 'ok', dropped_states: 1 } };
       default:
         return { status: 404 };
     }
+  }
+
+  private mikrotik(method: string, url: URL, body: any, headers: Headers): Reply {
+    if (url.pathname.startsWith('/rest/') && !headers.has('authorization')) return { status: 401, json: { error: 401 } };
+    if (url.pathname === '/rest/system/resource') return { json: { version: '7.25.3' } };
+    const match = url.pathname.match(/^\/rest\/(ip|ipv6)\/firewall\/raw(?:\/(.+))?$/);
+    if (!match) return { status: 404 };
+    const rules = this.mikrotikRules[match[1] as 'ip' | 'ipv6'];
+    if (method === 'GET') {
+      const comment = url.searchParams.get('comment');
+      return { json: comment === null ? rules : rules.filter((rule) => rule.comment === comment) };
+    }
+    if (method === 'PUT') {
+      const { 'place-before': before, ...rule } = body;
+      const index = before ? rules.findIndex((other) => other['.id'] === before) : rules.length;
+      if (index < 0) return { status: 500, json: { detail: "item referred by 'place-before' does not exist (11)" } };
+      rules.splice(index, 0, { '.id': `*A${this.nextHandle++}`, dynamic: 'false', invalid: 'false', ...rule });
+      return { status: 201, json: rules[index], write: true };
+    }
+    const index = rules.findIndex((rule) => rule['.id'] === decodeURIComponent(match[2] ?? ''));
+    if (index < 0) return { status: 404, json: { error: 404, message: 'Not Found' } };
+    rules.splice(index, 1);
+    return { status: 204, write: true };
   }
 
   private pihole(method: string, url: URL, body: any, headers: Headers): Reply {

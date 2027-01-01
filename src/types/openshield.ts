@@ -190,6 +190,8 @@ export interface GatewayEnforcementDetail {
   /** DNS only. Missing on older blocks, where the creator of the rule is unknown. */
   ruleCreated?: boolean;
   detail: string;
+  /** The rule was applied, but with this limit. */
+  warning?: string;
 }
 
 export interface ActionExecution {

@@ -64,13 +64,15 @@ Esse comando executa a validação de TypeScript, a suíte Vitest e o build de p
 python3 -m unittest discover -s node-fastapi/tests -v
 ```
 
-O workflow de CI executa as verificações JavaScript e os testes Python. Também está disponível uma verificação de integração com OpenWrt:
+O workflow de CI executa as verificações JavaScript e os testes Python. Também estão disponíveis verificações de integração com OpenWrt, OPNsense e MikroTik:
 
 ```bash
 npm run check:openwrt
+npm run check:opnsense
+npm run check:mikrotik
 ```
 
-Essa verificação exige o ambiente QEMU descrito pelo script e a configuração de testes do OpenWrt; não substitui a validação em hardware físico.
+Elas exigem o QEMU, como descrito no [manual de operação](MANUAL.md); não substituem a validação em hardware físico.
 
 ## Diretrizes de contribuição
 

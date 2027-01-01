@@ -6,7 +6,11 @@ import type {
   WorkspaceState,
 } from '../../src/types/openshield.ts';
 import { syncAdguardLive, syncPiholeLive, syncTechnitiumLive } from '../adapters/dnsAdapters.ts';
-import { reconcileGatewayFirewallRulesLive } from '../adapters/firewallAdapter.ts';
+import {
+  gatewayStatusRequest,
+  reconcileGatewayFirewallRulesLive,
+  type FirewallReconciliationSummary,
+} from '../adapters/firewallAdapter.ts';
 import { boundedFetchJson } from '../adapters/httpClient.ts';
 import { syncOpenWrtReadOnly } from '../adapters/openwrtAdapter.ts';
 import {
@@ -17,6 +21,11 @@ import {
   syncWireGuardLive,
 } from '../adapters/secondaryAdapters.ts';
 import { EventStore } from './events.ts';
+
+/** What the sync message says about blocks that were missing on the gateway. */
+const reconciliationSuffix = ({ reappliedExecutionIds, errors }: FirewallReconciliationSummary) =>
+  (reappliedExecutionIds.length > 0 ? ` · ${reappliedExecutionIds.length} regra(s) de firewall reconciliada(s)` : '') +
+  (errors.length > 0 ? ` · Aviso firewall: ${errors.join(' · ')}` : '');
 
 /** Reads the connected services, on request or on a schedule. */
 export abstract class SyncStore extends EventStore {
@@ -238,24 +247,17 @@ export abstract class SyncStore extends EventStore {
         : routerHits > 0
           ? ` · ${routerHits} tentativa(s) de acesso ao roteador`
           : '';
-      const recSuffix =
-        rec.reappliedExecutionIds.length > 0
-          ? ` · ${rec.reappliedExecutionIds.length} regra(s) de firewall reconciliada(s)`
-          : '';
-      message = `OpenWrt/Node real sincronizado: ${owrt.boardInfo.model} (${discovered} dispositivo(s), ${ingested} evento(s)${logSuffix}${recSuffix}).`;
-    } else if (adapter.kind === 'opnsense-api') {
-      const key = cred.username;
-      const secret = cred.secret;
-      const headers: Record<string, string> = {};
-      if (key && secret) {
-        headers.Authorization = `Basic ${Buffer.from(`${key}:${secret}`).toString('base64')}`;
-      }
-      const res = await boundedFetchJson<unknown>(adapter.liveEndpointUrl, {
+      message = `OpenWrt/Node real sincronizado: ${owrt.boardInfo.model} (${discovered} dispositivo(s), ${ingested} evento(s)${logSuffix}${reconciliationSuffix(rec)}).`;
+    } else if (adapter.kind === 'opnsense-api' || adapter.kind === 'mikrotik-rest') {
+      const mikrotik = adapter.kind === 'mikrotik-rest';
+      const product = mikrotik ? 'MikroTik' : 'OPNsense';
+      const { url, headers } = gatewayStatusRequest(adapter.kind, adapter.liveEndpointUrl, cred);
+      const res = await boundedFetchJson<unknown>(url, {
         headers,
         timeoutMs: adapter.timeoutMs || 5000,
       });
       if (!res.ok) {
-        throw new Error(`OPNsense (${adapter.name}) retornou HTTP ${res.status}.`);
+        throw new Error(`${product} (${adapter.name}) retornou HTTP ${res.status}.`);
       }
 
       const rec = await reconcileGatewayFirewallRulesLive(
@@ -272,19 +274,19 @@ export abstract class SyncStore extends EventStore {
           role: 'system',
           targetId: adapter.id,
           outcome: 'success',
-          detail: `Reconciliação OPNsense (${adapter.name}): ${rec.details.join(' · ')}`,
+          detail: `Reconciliação ${product} (${adapter.name}): ${rec.details.join(' · ')}`,
         });
       }
 
       const ev: OpenShieldEventV1 = {
-        eventId: `opn-${crypto.randomUUID().slice(0, 8)}`,
+        eventId: `${mikrotik ? 'mkt' : 'opn'}-${crypto.randomUUID().slice(0, 8)}`,
         schemaVersion: 'openshield.event.v1',
         occurredAt: nowIso,
         sourceIntegrationId: adapter.id,
         eventType: 'gateway.health',
         severity: 'info',
         dataSource: 'live',
-        summary: `OPNsense (${adapter.name}) sincronizado via API REST${rec.reappliedExecutionIds.length > 0 ? ` · ${rec.reappliedExecutionIds.length} regra(s) reconciliada(s)` : ''}.`,
+        summary: `${product} (${adapter.name}) sincronizado via API REST${reconciliationSuffix(rec)}.`,
         payload:
           res.data && typeof res.data === 'object' && !Array.isArray(res.data)
             ? (res.data as Record<string, unknown>)
