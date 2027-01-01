@@ -1,84 +1,77 @@
 # OpenShield
 
+[English](README.md) · [Português (Brasil)](README.pt-BR.md)
+
 [![CI](https://github.com/squassina/OpenShield/actions/workflows/ci.yml/badge.svg)](https://github.com/squassina/OpenShield/actions/workflows/ci.yml)
 
-**One dashboard for the security tools you already run at home or in a small office, with blocks you can always undo.**
+**See what is happening on your home network. Investigate security events and apply reversible protections from one self-hosted dashboard.**
 
-[Live demo](https://squassina.github.io/OpenShield/) (read-only, fictional data) · [How it was built](https://ricardo.squassina.ia.br/en/articles/openshield/) · [Manual em português](docs/MANUAL.md)
+OpenShield brings signals from the network tools you already use into a shared view. It correlates related events into incidents and lets an administrator apply temporary blocks to supported DNS services and gateways—with explicit autonomy levels, expiration and rollback.
 
-![OpenShield overview screen with a demo home network: open incidents, blocked DNS queries and router access attempts](docs/images/overview.png)
+[**Open the live demo**](https://ricardo.squassina.ia.br/OpenShield/) · [Product overview](https://ricardo.squassina.ia.br/en/articles/openshield/) · [Installation and operations manual](docs/MANUAL.md)
 
-## The problem
+> The live demo uses fictional data and is read-only. It does not connect to your network.
 
-A camera starts talking to an unusual address. The intrusion detector sees it, a threat feed knows the address, and the router could block it. Those are three tools with three screens, and nobody is watching them.
+![OpenShield overview showing a sample home network, incidents and security activity](docs/images/overview.png)
 
-OpenShield collects their events, groups related ones into incidents, and can apply a temporary block on the router or the DNS server.
+## Why OpenShield
 
-## What makes it safe to use
+Home and small-office networks often rely on several separate tools: DNS filtering, router/firewall controls, intrusion detection and device monitoring. Each tool has its own interface and events are difficult to connect.
 
-- **It observes by default.** At level L0, every action is only simulated. You raise the limit yourself, up to L3, where an administrator approves each action.
-- **Every block ends.** It has a time limit and a rollback. It counts as removed only after the router or DNS server confirms it.
-- **You can stop everything.** The emergency stop returns to L0 and starts removing active blocks.
-- **AI explains, it does not act.** The model runs on your network through Ollama, and no code turns its answer into a firewall rule. Gemini is optional and off.
-- **Your network does not depend on it.** Traffic does not pass through OpenShield, so the network keeps working if it stops.
+OpenShield provides a common operational view:
 
-![Policies screen with the four autonomy levels and a simulated block](docs/images/policies.png)
+- **One view of network activity:** collect status and security signals from supported services.
+- **Related events grouped into incidents:** correlate signals using deterministic rules.
+- **Human-controlled response:** choose an autonomy level before an action can be applied.
+- **Reversible protections:** temporary blocks have an expiry and rollback; removal is considered complete only after the target service confirms it.
+- **Local-first AI assistance:** a local model can help explain and triage incidents, but its output does not directly create firewall rules.
 
-## Try it
+## What it can connect to
 
-You need Docker with Compose.
+| Area | Supported integrations |
+| --- | --- |
+| DNS filtering | Pi-hole v6, AdGuard Home, Technitium |
+| Routers and firewalls | OpenWrt, OPNsense |
+| Detection and threat intelligence | Suricata, Zeek, Wazuh, CrowdSec |
+| Home and infrastructure monitoring | Home Assistant, Uptime Kuma, Netdata |
+| Other services | WireGuard, Nginx Proxy Manager, Ollama and compatible JSON endpoints |
 
-```bash
-git clone https://github.com/squassina/OpenShield.git
-cd OpenShield
-docker compose up -d --build
-```
+Integration capabilities vary by service. See the [operations manual](docs/MANUAL.md) for configuration details.
 
-Open <http://localhost:3000>. To explore without connecting anything, go to **Settings** and load the demo scenario. Before connecting real equipment, read [SECURITY.md](SECURITY.md).
+## Safety by design
 
-## What it connects to
+- **L0 — Observe/simulate:** actions are simulated.
+- **Higher levels — Controlled action:** autonomy can be raised up to L3, where an administrator approves each action.
+- **Time-limited blocks:** protections have an expiry and rollback.
+- **Emergency stop:** returns the system to L0 and initiates removal of active blocks.
+- **Out-of-path design:** network traffic does not pass through OpenShield; it is not a network gateway or firewall replacement.
 
-| Group | Tools | What OpenShield can do |
-| --- | --- | --- |
-| DNS | Pi-hole v6, AdGuard Home, Technitium | Read activity, block and unblock domains |
-| Router and firewall | OpenWrt, OPNsense | Read status, block and unblock addresses |
-| Detection | Suricata, Zeek, Wazuh, CrowdSec | Receive alerts |
-| Home and monitoring | Home Assistant, Uptime Kuma, Netdata | Read status |
-| Other | WireGuard, Nginx Proxy Manager, Ollama, any JSON endpoint | Read status, or run the local AI model |
+![OpenShield policy screen showing autonomy levels and a simulated action](docs/images/policies.png)
 
-## How it is built
+## Project status and limitations
 
-```mermaid
-flowchart LR
-  T[Network tools] -->|events| A[Adapters]
-  A --> C[Correlator with fixed rules]
-  C --> I[Incidents]
-  I -.explained by.-> M[Local AI model]
-  I --> P{Person starts an action}
-  P --> G[Policy gate L0 to L3]
-  G -->|temporary rule| T
-```
+OpenShield is under active development. Automated TypeScript and Python tests run in CI.
 
-React and Vite on the front, Node.js 22 with Express and SQLite behind it, and a small Python service (FastAPI) that receives events from the local network.
+**Hardware validation is incomplete.** Blocks have been checked against OpenWrt 25.12.6 in a virtual machine, and against AdGuard Home and Pi-hole running in containers. OPNsense, physical routers and end-to-end verification that real traffic is dropped have not yet been validated.
 
-## Limits
+Other important limitations:
 
-- **Not tested on real hardware.** Blocks were checked on OpenWrt 25.12.6 in a virtual machine, and on AdGuard Home and Pi-hole in containers. OPNsense, physical routers and the actual dropping of traffic were not verified.
-- **For a trusted local network only.** Do not expose it to the internet. Login is optional until you create an administrator.
-- **It does not replace** a firewall, an intrusion detector or a SIEM.
-- **Partly in Portuguese.** The interface has English and Portuguese, but the manual and the demo data are in Portuguese.
+- Run it only on a trusted local network. **Do not expose the dashboard or companion service directly to the internet.**
+- Create an administrator before allowing other users onto the network; access is not protected by an administrator account until one is configured.
+- OpenShield complements—not replaces—a firewall, IDS/IPS or SIEM.
+- The interface supports English and Brazilian Portuguese. The operational manual and demo data are currently in Portuguese.
 
-## Develop
+Check the [roadmap](PLAN.md) for current work and known gaps. Report security issues through [GitHub private vulnerability reporting](https://github.com/squassina/OpenShield/security/advisories/new), not public issues.
 
-```bash
-npm ci
-npm run dev             # http://localhost:3000
-npm run check           # types, tests and build
-npm run check:openwrt   # blocks and rollback on a real OpenWrt in a virtual machine
-```
+## Explore and contribute
 
-CI also runs the Python tests. See the [roadmap](PLAN.md) and the [design notes](specs/).
+- [Installation and operations manual](docs/MANUAL.md) — prerequisites, Docker Compose setup, credentials, integrations and operation.
+- [Developer guide](docs/DEVELOPMENT.md) — architecture, local development and test commands.
+- [Roadmap](PLAN.md)
+- [Security policy](SECURITY.md)
+
+Contributions should preserve the safety and persistence invariants described in [AGENTS.md](AGENTS.md). Open an issue to discuss substantial changes before submitting a pull request.
 
 ## License
 
-Copyright (C) 2026 Ricardo Squassina Lee. OpenShield is under the [GNU AGPL v3](LICENSE): if you change it and offer it to others over a network, you must share your source code too.
+OpenShield is licensed under the [GNU Affero General Public License v3.0](LICENSE). If you modify the software and make it available to users over a network, the AGPL-3.0 requires you to provide the corresponding source code under its terms.
