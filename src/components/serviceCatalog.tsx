@@ -4,6 +4,7 @@ import type { IntegrationAdapter } from '../types/openshield';
 export type ServiceCatalogKey =
   | 'openwrt-rpcd'
   | 'opnsense-api'
+  | 'mikrotik-rest'
   | 'wireguard-vpn'
   | 'nginx-proxy-manager'
   | 'pihole-v6'
@@ -119,7 +120,7 @@ export const SERVICE_CATALOG: ServiceTemplate[] = [
   {
     key: 'opnsense-api',
     category: 'network',
-    label: 'OPNsense / pfSense',
+    label: 'OPNsense',
     shortDesc: 'Firewall de perímetro, VLANs e estado via API REST',
     domain: 'gateway',
     kind: 'opnsense-api',
@@ -131,6 +132,25 @@ export const SERVICE_CATALOG: ServiceTemplate[] = [
     usernamePlaceholder: 'Cole a API Key gerada no OPNsense',
     showsSecret: true,
     secretLabel: 'API Secret (write-only)',
+    showsModelName: false,
+    showsBoardFields: true,
+    showsCustomDomainKind: false,
+  },
+  {
+    key: 'mikrotik-rest',
+    category: 'network',
+    label: 'MikroTik RouterOS',
+    shortDesc: 'Roteador / Firewall com RouterOS v7 via API REST',
+    domain: 'gateway',
+    kind: 'mikrotik-rest',
+    defaultIdPrefix: 'mikrotik-gw',
+    defaultNamePrefix: 'MikroTik',
+    urlPlaceholder: 'https://192.168.88.1',
+    showsUsername: true,
+    usernameLabel: 'Usuário RouterOS',
+    usernamePlaceholder: 'ex: openshield',
+    showsSecret: true,
+    secretLabel: 'Senha RouterOS (write-only)',
     showsModelName: false,
     showsBoardFields: true,
     showsCustomDomainKind: false,

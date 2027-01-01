@@ -997,7 +997,7 @@ export const ptBR = {
     uciPersistTitle: 'Persistência OpenWrt UCI + Reconciliação Pós-Reboot',
     uciPersistDesc: 'Reconciliação automática no sync; UCI opcional grava regras em /etc/config/firewall.',
     uciPersistLongDesc:
-      'Durante toda sincronização com gateways OpenWrt/OPNsense, o OpenShield verifica regras ativas e reaplica automaticamente qualquer bloqueio perdido após reboot do roteador. Opcionalmente, ative também a gravação persistente em /etc/config/firewall (UCI) no OpenWrt.',
+      'Durante toda sincronização com gateways OpenWrt/OPNsense/MikroTik, o OpenShield verifica regras ativas e reaplica automaticamente qualquer bloqueio perdido após reboot do roteador. Opcionalmente, ative também a gravação persistente em /etc/config/firewall (UCI) no OpenWrt.',
     reconciledAtLabel: 'Reconciliado pós-reboot às {{ts}}',
     multiGatewayFanout: 'Fanout Multi-Gateway ({{count}})',
     gwStatus: {
@@ -1183,7 +1183,7 @@ export const ptBR = {
     addServiceTitle: 'Adicionar Serviço',
     addServiceSteps:
       '1. Escolha o serviço · 2. Preencha os campos exibidos (URLs e senhas podem ficar em branco para preencher depois) · 3. Salve o serviço.',
-    catAll: 'Todos (16)',
+    catAll: 'Todos (17)',
     catDns: 'DNS & Bloqueio',
     catNetwork: 'Rede, VPN & Proxy',
     catSecurity: 'IDS, SIEM & Intel',
@@ -1294,11 +1294,18 @@ export const ptBR = {
         secretLabel: 'Senha / Token ubus (write-only)',
       },
       'opnsense-api': {
-        label: 'OPNsense / pfSense',
+        label: 'OPNsense',
         shortDesc: 'Firewall de perímetro, VLANs e estado via API REST',
         usernameLabel: 'API Key (usuário)',
         usernamePlaceholder: 'Cole a API Key gerada no OPNsense',
         secretLabel: 'API Secret (write-only)',
+      },
+      'mikrotik-rest': {
+        label: 'MikroTik RouterOS',
+        shortDesc: 'Roteador / Firewall com RouterOS v7 via API REST',
+        usernameLabel: 'Usuário RouterOS',
+        usernamePlaceholder: 'ex: openshield',
+        secretLabel: 'Senha RouterOS (write-only)',
       },
       'wireguard-vpn': {
         label: 'WireGuard / wg-easy',

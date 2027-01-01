@@ -440,6 +440,10 @@ export abstract class BlockStore extends NotificationStore {
       .filter((r) => r.status !== 'applied')
       .map((r) => `${r.gatewayName}: ${r.detail}`)
       .join(' | ');
+    const warnings = confirmed
+      .filter((r) => r.warning)
+      .map((r) => `${r.gatewayName}: ${r.warning}`)
+      .join(' | ');
     // Expiry, rollback or the kill switch may have ended the block during the apply.
     const ended = exec.status !== 'applying';
     if (ended || confirmed.length === 0) {
@@ -469,7 +473,7 @@ export abstract class BlockStore extends NotificationStore {
       ruleRef: confirmed.map((r) => r.ruleRef).filter(Boolean).join(' + ') || undefined,
       verificationDetail:
         `${intro} Confirmado em ${confirmed.length}/${results.length} serviço(s): ` +
-        `${confirmed.map((r) => r.gatewayName).join(', ')}.${failures ? ` Falhas: ${failures}.` : ''} ` +
+        `${confirmed.map((r) => r.gatewayName).join(', ')}.${failures ? ` Falhas: ${failures}.` : ''}${warnings ? ` Atenção: ${warnings}` : ''} ` +
         `Expiração automática em ${exec.ttlSeconds}s.`,
     });
   }

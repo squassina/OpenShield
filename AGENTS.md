@@ -7,6 +7,8 @@
 - `npm run lint` — typecheck (tsc). No ESLint; do not add unpinned config without asking.
 - `npm test` — Vitest suite (`tests/`). Python companion: `python3 -m unittest discover -s node-fastapi/tests -v`.
 - `npm run check:openwrt` — live OpenWrt check in QEMU (needs `qemu-system-x86_64`).
+- `npm run check:opnsense` — the same for OPNsense, with real traffic (also needs `bunzip2`).
+- `npm run check:mikrotik` — the same for MikroTik RouterOS, with forwarded traffic (also needs `unzip`).
 - CI (`.github/workflows/ci.yml`) runs the same gates plus the Python suite.
 
 ## Repo layout
@@ -25,7 +27,7 @@
 | Nav tab | Flow |
 |---|---|
 | Overview | incident/threat radar, security timeline, host metrics, anomaly alerts, telemetry dashboard, geo threat map |
-| Gateway & Integrations | service connections (OpenWrt, OPNsense, Pi-hole, AdGuard, Technitium, CrowdSec…), sync, router access attempts |
+| Gateway & Integrations | service connections (OpenWrt, OPNsense, MikroTik, Pi-hole, AdGuard, Technitium, CrowdSec…), sync, router access attempts |
 | Devices & Topology | network devices, segments, topology map |
 | DNS & Privacy | DNS blocks, privacy status |
 | Incidents & AI | incidents, AI triage |

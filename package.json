@@ -13,6 +13,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check:openwrt": "node scripts/check-openwrt.ts",
+    "check:opnsense": "node scripts/check-opnsense.ts",
+    "check:mikrotik": "node scripts/check-mikrotik.ts",
     "check": "npm run lint && npm test && npm run build"
   },
   "dependencies": {

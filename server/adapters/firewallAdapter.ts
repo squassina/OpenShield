@@ -12,6 +12,8 @@ export interface FirewallEnforcementResult {
   ruleRef?: string;
   gatewayId?: string;
   detail: string;
+  /** The rule works, but the user must know this. */
+  warning?: string;
 }
 
 export interface FirewallRuleTarget {
@@ -67,6 +69,11 @@ function isOpenWrtUbusAdapter(adapter: IntegrationAdapter): boolean {
   return !isNodeOnly;
 }
 
+/** True for the gateways that accept firewall blocks. */
+function canEnforce(adapter: IntegrationAdapter): boolean {
+  return isOpenWrtUbusAdapter(adapter) || adapter.kind === 'opnsense-api' || adapter.kind === 'mikrotik-rest';
+}
+
 function resolveOpenWrtUbusUrl(endpointUrl: string): string {
   const trimmed = endpointUrl.trim();
   return trimmed.includes('/ubus') ? trimmed : `${trimmed.replace(/\/+$/, '')}/ubus`;
@@ -80,7 +87,7 @@ export function selectLiveGatewayAdapters(
     (i) =>
       i.mode === 'live' &&
       Boolean(i.liveEndpointUrl?.trim()) &&
-      (isOpenWrtUbusAdapter(i) || i.kind === 'opnsense-api'),
+      canEnforce(i),
   );
 
   if (preferredSiteId) {
@@ -421,15 +428,65 @@ function buildOpnsenseAuthHeader(credentials: { username?: string; secret?: stri
   };
 }
 
+/** An address in the alias blocks nothing by itself, so a block needs a rule of the administrator that uses the alias. */
+async function assertOpnsenseBlockRule(
+  adapter: IntegrationAdapter,
+  baseUrl: string,
+  headers: Record<string, string>,
+  family: 'ip' | 'ip6',
+): Promise<void> {
+  const res = await boundedFetchJson<{ rows?: Array<Record<string, unknown>> }>(
+    `${baseUrl}/api/firewall/filter/search_rule`,
+    { method: 'POST', headers, body: JSON.stringify({ searchPhrase: OPNSENSE_ALIAS_NAME }), timeoutMs: 5000 },
+  );
+  if (!res.ok || !Array.isArray(res.data?.rows)) {
+    throw new Error(`OPNsense (${adapter.name}): não foi possível ler as regras de firewall (HTTP ${res.status}).`);
+  }
+  const blocksAlias = res.data.rows.some(
+    (rule) =>
+      rule.enabled === '1' &&
+      (rule.action === 'block' || rule.action === 'reject') &&
+      rule.direction !== 'out' &&
+      (rule.ipprotocol === 'inet46' || rule.ipprotocol === (family === 'ip6' ? 'inet6' : 'inet')) &&
+      (rule.protocol ?? 'any') === 'any' &&
+      String(rule.source_net).split(',').includes(OPNSENSE_ALIAS_NAME) &&
+      rule.source_not !== '1' &&
+      rule.destination_net === 'any',
+  );
+  if (!blocksAlias) {
+    throw new Error(
+      `OPNsense (${adapter.name}) não tem uma regra ativa que bloqueie ${family === 'ip6' ? 'IPv6' : 'IPv4'} com origem ${OPNSENSE_ALIAS_NAME}, qualquer protocolo e qualquer destino. Crie a regra descrita no manual.`,
+    );
+  }
+}
+
+/** Ends open connections, which pf would otherwise keep. Returns a warning if that was not possible. */
+async function killOpnsenseStates(baseUrl: string, headers: Record<string, string>, ip: string): Promise<string | undefined> {
+  try {
+    const res = await boundedFetchJson<{ result?: string }>(`${baseUrl}/api/diagnostics/firewall/kill_states`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ filter: ip }),
+      timeoutMs: 5000,
+    });
+    if (res.ok && res.data?.result === 'ok') return undefined;
+    throw new Error(`HTTP ${res.status}`);
+  } catch (err) {
+    // The rule already blocks new connections, so the block itself is kept.
+    return `Conexões já abertas podem continuar, porque não foi possível encerrá-las (${err instanceof Error ? err.message : 'erro desconhecido'}). Verifique a permissão "Diagnostics: Show States".`;
+  }
+}
+
 async function applyOpnsenseRule(
   adapter: IntegrationAdapter,
   target: FirewallRuleTarget,
   credentials: { username?: string; secret?: string },
 ): Promise<FirewallEnforcementResult> {
   if (!target.targetIp) throw new Error('Bloqueio sem IP alvo.');
-  const { ip } = assertValidIp(target.targetIp);
+  const { ip, family } = assertValidIp(target.targetIp);
   const baseUrl = adapter.liveEndpointUrl.replace(/\/api.*$/, '').replace(/\/+$/, '');
   const headers = buildOpnsenseAuthHeader(credentials);
+  await assertOpnsenseBlockRule(adapter, baseUrl, headers, family);
 
   const addRes = await boundedFetchJson<{ status?: string }>(
     `${baseUrl}/api/firewall/alias_util/add/${OPNSENSE_ALIAS_NAME}`,
@@ -453,11 +510,16 @@ async function applyOpnsenseRule(
     timeoutMs: 5000,
   });
 
+  if (!(await listOpnsenseAliasIps(adapter, credentials)).has(ip)) {
+    throw new Error(`${ip} não aparece no alias ${OPNSENSE_ALIAS_NAME} de ${adapter.name}.`);
+  }
+
   return {
     enforcementMode: 'live',
     gatewayId: adapter.id,
     ruleRef: `opnsense:alias/${OPNSENSE_ALIAS_NAME}:${ip}`,
     detail: `Bloqueio real aplicado em ${adapter.name} (alias ${OPNSENSE_ALIAS_NAME} -> ${ip}) e filtro recarregado.`,
+    warning: await killOpnsenseStates(baseUrl, headers, ip),
   };
 }
 
@@ -528,6 +590,121 @@ async function rollbackOpnsenseRule(
   };
 }
 
+interface MikrotikRule {
+  '.id': string;
+  /** RouterOS sends booleans as text, and leaves out `disabled` when it is false. */
+  disabled?: string;
+  invalid?: string;
+  dynamic?: string;
+}
+
+const isMikrotikRuleActive = (rule: MikrotikRule) => rule.disabled !== 'true' && rule.invalid !== 'true';
+
+/** Address of the RouterOS v7 REST API. The saved address can be only the router, or any path on it. */
+export const mikrotikRestUrl = (endpoint: string) => `${new URL(endpoint.trim()).origin}/rest`;
+
+/** Calls the table of raw rules. They run before connection tracking, so they also stop open connections. */
+async function mikrotikRaw<T>(
+  adapter: IntegrationAdapter,
+  credentials: { username?: string; secret?: string },
+  family: 'ip' | 'ip6',
+  method: 'GET' | 'PUT' | 'DELETE',
+  path: string,
+  body?: Record<string, string>,
+): Promise<T> {
+  const { username, secret } = credentials;
+  if (!username || !secret) throw new Error(`Usuário e senha da API ausentes para ${adapter.name}.`);
+  const res = await boundedFetchJson<T & { detail?: string; message?: string }>(
+    `${mikrotikRestUrl(adapter.liveEndpointUrl)}/${family === 'ip6' ? 'ipv6' : 'ip'}/firewall/raw${path}`,
+    {
+      method,
+      headers: { Authorization: `Basic ${Buffer.from(`${username}:${secret}`).toString('base64')}` },
+      body: body && JSON.stringify(body),
+      timeoutMs: 5000,
+    },
+  );
+  // Another request may have deleted the rule first. The caller always lists the rules afterwards.
+  if (!res.ok && !(method === 'DELETE' && res.status === 404)) {
+    throw new Error(
+      `MikroTik (${adapter.name}) recusou a operação (HTTP ${res.status}: ${res.data?.detail ?? res.data?.message ?? 'sem detalhe'}). O usuário precisa das políticas read, write, api e rest-api.`,
+    );
+  }
+  return res.data;
+}
+
+async function listMikrotikRules(
+  adapter: IntegrationAdapter,
+  executionId: string,
+  targetIp: string | undefined,
+  credentials: { username?: string; secret?: string },
+): Promise<MikrotikRule[]> {
+  if (!targetIp) throw new Error('Bloqueio sem IP alvo registrado; a regra não pode ser consultada.');
+  const { family } = assertValidIp(targetIp);
+  const comment = encodeURIComponent(`openshield_${executionId}`);
+  const rules = await mikrotikRaw<MikrotikRule[]>(adapter, credentials, family, 'GET', `?comment=${comment}`);
+  if (!Array.isArray(rules)) throw new Error(`MikroTik (${adapter.name}): resposta inesperada ao listar as regras.`);
+  return rules;
+}
+
+async function applyMikrotikRule(
+  adapter: IntegrationAdapter,
+  target: FirewallRuleTarget,
+  credentials: { username?: string; secret?: string },
+): Promise<FirewallEnforcementResult> {
+  if (!target.targetIp) throw new Error('Bloqueio sem IP alvo.');
+  const { ip, family } = assertValidIp(target.targetIp);
+  const existing = await mikrotikRaw<MikrotikRule[]>(adapter, credentials, family, 'GET', '?.proplist=.id,dynamic');
+  // The first matching rule wins, so the block goes before the rules of the owner.
+  const first = Array.isArray(existing) ? existing.find((rule) => rule.dynamic !== 'true') : undefined;
+  await mikrotikRaw(adapter, credentials, family, 'PUT', '', {
+    chain: 'prerouting',
+    'src-address': ip,
+    action: 'drop',
+    comment: `openshield_${target.executionId}`,
+    ...(first ? { 'place-before': first['.id'] } : {}),
+  });
+
+  const rule = (await listMikrotikRules(adapter, target.executionId, ip, credentials)).find(isMikrotikRuleActive);
+  if (!rule) throw new Error(`A regra openshield_${target.executionId} não está ativa em ${adapter.name}.`);
+  return {
+    enforcementMode: 'live',
+    gatewayId: adapter.id,
+    ruleRef: `mikrotik:${family === 'ip6' ? 'ipv6' : 'ip'}/firewall/raw:${rule['.id']}`,
+    detail: `Bloqueio real aplicado em ${adapter.name} (raw prerouting, origem ${ip}).`,
+  };
+}
+
+async function rollbackMikrotikRule(
+  adapter: IntegrationAdapter,
+  executionId: string,
+  targetIp: string | undefined,
+  credentials: { username?: string; secret?: string },
+): Promise<FirewallEnforcementResult> {
+  const rules = await listMikrotikRules(adapter, executionId, targetIp, credentials);
+  const { family } = assertValidIp(targetIp ?? '');
+  for (const rule of rules) {
+    await mikrotikRaw(adapter, credentials, family, 'DELETE', `/${encodeURIComponent(rule['.id'])}`);
+  }
+  if ((await listMikrotikRules(adapter, executionId, targetIp, credentials)).length > 0) {
+    throw new Error(`A regra openshield_${executionId} ainda aparece em ${adapter.name}.`);
+  }
+  return {
+    enforcementMode: 'live',
+    gatewayId: adapter.id,
+    detail: `Remoção confirmada em ${adapter.name}: ${rules.length} regra(s) removida(s).`,
+  };
+}
+
+function applyRule(
+  adapter: IntegrationAdapter,
+  target: FirewallRuleTarget,
+  credentials: { username?: string; secret?: string },
+): Promise<FirewallEnforcementResult> {
+  if (adapter.kind === 'openwrt-rpcd') return applyOpenWrtRule(adapter, target, credentials);
+  if (adapter.kind === 'mikrotik-rest') return applyMikrotikRule(adapter, target, credentials);
+  return applyOpnsenseRule(adapter, target, credentials);
+}
+
 /**
  * Applies a rule on every given gateway, and returns one result per gateway.
  * `failed` does not prove that no rule exists, because a reply can be lost.
@@ -542,11 +719,8 @@ export async function applyFirewallRuleLive(
       const base = { gatewayId: gw.id, gatewayName: gw.name, enforcementMode: 'live' } as const;
       const creds = getCredential(gw.id) ?? {};
       try {
-        const res =
-          gw.kind === 'openwrt-rpcd'
-            ? await applyOpenWrtRule(gw, target, creds)
-            : await applyOpnsenseRule(gw, target, creds);
-        return { ...base, status: 'applied', ruleRef: res.ruleRef, detail: res.detail };
+        const res = await applyRule(gw, target, creds);
+        return { ...base, status: 'applied', ruleRef: res.ruleRef, detail: res.detail, warning: res.warning };
       } catch (err) {
         return { ...base, status: 'failed', detail: err instanceof Error ? err.message : 'Falha desconhecida no gateway.' };
       }
@@ -579,7 +753,9 @@ export async function rollbackFirewallRuleLive(
         const res =
           gw.kind === 'openwrt-rpcd'
             ? await rollbackOpenWrtRule(gw, params.executionId, creds, params.persistentUci)
-            : await rollbackOpnsenseRule(gw, params.targetIp, creds);
+            : gw.kind === 'mikrotik-rest'
+              ? await rollbackMikrotikRule(gw, params.executionId, params.targetIp, creds)
+              : await rollbackOpnsenseRule(gw, params.targetIp, creds);
         return { ...previous, enforcementMode: 'live', status: 'rolled_back', detail: res.detail };
       } catch (err) {
         const detail = err instanceof Error ? err.message : 'Falha na remoção.';
@@ -607,7 +783,7 @@ export async function reconcileGatewayFirewallRulesLive(
   if (
     adapter.mode !== 'live' ||
     !adapter.liveEndpointUrl?.trim() ||
-    (!isOpenWrtUbusAdapter(adapter) && adapter.kind !== 'opnsense-api')
+    !canEnforce(adapter)
   ) {
     return summary;
   }
@@ -637,6 +813,13 @@ export async function reconcileGatewayFirewallRulesLive(
     if (adapter.kind === 'openwrt-rpcd') {
       const stdout = await listOpenWrtRulesetStdout(adapter, creds);
       isPresent = (exec) => parseOpenWrtHandlesFromStdout(stdout, exec.id).found;
+    } else if (adapter.kind === 'mikrotik-rest') {
+      const present = new Set<string>();
+      for (const exec of candidates) {
+        const rules = await listMikrotikRules(adapter, exec.id, exec.targetIp, creds);
+        if (rules.some(isMikrotikRuleActive)) present.add(exec.id);
+      }
+      isPresent = (exec) => present.has(exec.id);
     } else {
       const aliasIps = await listOpnsenseAliasIps(adapter, creds);
       isPresent = (exec) => aliasIps.has(canonicalIp(exec.targetIp ?? ''));
@@ -666,9 +849,7 @@ export async function reconcileGatewayFirewallRulesLive(
     };
     try {
       const reapplied = await whileApplying(exec.id, () =>
-        adapter.kind === 'openwrt-rpcd'
-          ? applyOpenWrtRule(adapter, target, creds)
-          : applyOpnsenseRule(adapter, target, creds),
+        applyRule(adapter, target, creds),
       );
       if (!isActive(exec)) throw new Error('O bloqueio terminou durante a reaplicação.');
 

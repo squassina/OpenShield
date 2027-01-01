@@ -31,7 +31,7 @@ OpenShield provides a common operational view:
 | Area | Supported integrations |
 | --- | --- |
 | DNS filtering | Pi-hole v6, AdGuard Home, Technitium |
-| Routers and firewalls | OpenWrt, OPNsense |
+| Routers and firewalls | OpenWrt, OPNsense, MikroTik (RouterOS v7) |
 | Detection and threat intelligence | Suricata, Zeek, Wazuh, CrowdSec |
 | Home and infrastructure monitoring | Home Assistant, Uptime Kuma, Netdata |
 | Other services | WireGuard, Nginx Proxy Manager, Ollama and compatible JSON endpoints |
@@ -52,7 +52,7 @@ Integration capabilities vary by service. See the [operations manual](docs/MANUA
 
 OpenShield is under active development. Automated TypeScript and Python tests run in CI.
 
-**Hardware validation is incomplete.** Blocks have been checked against OpenWrt 25.12.6 in a virtual machine, and against AdGuard Home and Pi-hole running in containers. OPNsense, physical routers and end-to-end verification that real traffic is dropped have not yet been validated.
+**Hardware validation is incomplete.** Blocks have been checked against OpenWrt 25.12.6, OPNsense 26.7 and MikroTik RouterOS 7.25.3 in virtual machines, and against AdGuard Home and Pi-hole running in containers. Dropping of real IPv4 traffic has been checked in virtual machines only: on MikroTik for traffic forwarded between networks, and on OPNsense for connections to the firewall itself. Physical routers have not yet been validated.
 
 Other important limitations:
 

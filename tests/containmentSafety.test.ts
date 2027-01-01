@@ -251,6 +251,15 @@ describe.each(kinds)('a %s block', (_kind, adapter, addTarget, makeBlock) => {
   });
 });
 
+it('syncs a MikroTik router, and restores a block that it lost', async () => {
+  const gateway = network.add('mikrotik', 'http://mikrotik.test');
+  const store = startWith([service('gw-m', 'mikrotik-rest', 'http://mikrotik.test')], [block({ gatewayResults: [result('gw-m')] })]);
+  const { result: synced } = await store.syncIntegration('gw-m');
+  expect(synced.message).toContain('MikroTik (gw-m) sincronizado via API REST · 1 regra(s)');
+  expect(gateway.mikrotikRules.ip.at(-1)).toMatchObject({ comment: 'openshield_act-1', 'src-address': IP });
+  expect(auditTypes(store)).toContain('firewall.reconciled');
+});
+
 describe('a firewall block on two gateways', () => {
   it('finishes only when both confirm, and does not contact the confirmed one again', async () => {
     const openwrt = addOpenWrt();
@@ -669,6 +678,13 @@ describe('a new block', () => {
 
     await store.rollbackExecution(first(store).id);
     expect((await propose(store)).execution.status).toBe('verified');
+  });
+
+  it('tells the user when open connections may continue', async () => {
+    addOpnsense().override = (path) => (path.endsWith('/kill_states') ? { status: 403, json: {} } : undefined);
+    const { execution } = await propose(startForNewBlock([OPNSENSE]));
+    expect(execution.status).toBe('verified');
+    expect(execution.verificationDetail).toContain('Atenção: gw-b: Conexões já abertas podem continuar');
   });
 
   it('names the gateway that failed when another one confirmed', async () => {

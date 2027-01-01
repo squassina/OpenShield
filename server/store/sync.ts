@@ -6,7 +6,7 @@ import type {
   WorkspaceState,
 } from '../../src/types/openshield.ts';
 import { syncAdguardLive, syncPiholeLive, syncTechnitiumLive } from '../adapters/dnsAdapters.ts';
-import { reconcileGatewayFirewallRulesLive } from '../adapters/firewallAdapter.ts';
+import { mikrotikRestUrl, reconcileGatewayFirewallRulesLive } from '../adapters/firewallAdapter.ts';
 import { boundedFetchJson } from '../adapters/httpClient.ts';
 import { syncOpenWrtReadOnly } from '../adapters/openwrtAdapter.ts';
 import {
@@ -243,19 +243,22 @@ export abstract class SyncStore extends EventStore {
           ? ` · ${rec.reappliedExecutionIds.length} regra(s) de firewall reconciliada(s)`
           : '';
       message = `OpenWrt/Node real sincronizado: ${owrt.boardInfo.model} (${discovered} dispositivo(s), ${ingested} evento(s)${logSuffix}${recSuffix}).`;
-    } else if (adapter.kind === 'opnsense-api') {
+    } else if (adapter.kind === 'opnsense-api' || adapter.kind === 'mikrotik-rest') {
+      const mikrotik = adapter.kind === 'mikrotik-rest';
+      const product = mikrotik ? 'MikroTik' : 'OPNsense';
       const key = cred.username;
       const secret = cred.secret;
       const headers: Record<string, string> = {};
       if (key && secret) {
         headers.Authorization = `Basic ${Buffer.from(`${key}:${secret}`).toString('base64')}`;
       }
-      const res = await boundedFetchJson<unknown>(adapter.liveEndpointUrl, {
+      const url = mikrotik ? `${mikrotikRestUrl(adapter.liveEndpointUrl)}/system/resource` : adapter.liveEndpointUrl;
+      const res = await boundedFetchJson<unknown>(url, {
         headers,
         timeoutMs: adapter.timeoutMs || 5000,
       });
       if (!res.ok) {
-        throw new Error(`OPNsense (${adapter.name}) retornou HTTP ${res.status}.`);
+        throw new Error(`${product} (${adapter.name}) retornou HTTP ${res.status}.`);
       }
 
       const rec = await reconcileGatewayFirewallRulesLive(
@@ -272,19 +275,19 @@ export abstract class SyncStore extends EventStore {
           role: 'system',
           targetId: adapter.id,
           outcome: 'success',
-          detail: `Reconciliação OPNsense (${adapter.name}): ${rec.details.join(' · ')}`,
+          detail: `Reconciliação ${product} (${adapter.name}): ${rec.details.join(' · ')}`,
         });
       }
 
       const ev: OpenShieldEventV1 = {
-        eventId: `opn-${crypto.randomUUID().slice(0, 8)}`,
+        eventId: `${mikrotik ? 'mkt' : 'opn'}-${crypto.randomUUID().slice(0, 8)}`,
         schemaVersion: 'openshield.event.v1',
         occurredAt: nowIso,
         sourceIntegrationId: adapter.id,
         eventType: 'gateway.health',
         severity: 'info',
         dataSource: 'live',
-        summary: `OPNsense (${adapter.name}) sincronizado via API REST${rec.reappliedExecutionIds.length > 0 ? ` · ${rec.reappliedExecutionIds.length} regra(s) reconciliada(s)` : ''}.`,
+        summary: `${product} (${adapter.name}) sincronizado via API REST${rec.reappliedExecutionIds.length > 0 ? ` · ${rec.reappliedExecutionIds.length} regra(s) reconciliada(s)` : ''}.`,
         payload:
           res.data && typeof res.data === 'object' && !Array.isArray(res.data)
             ? (res.data as Record<string, unknown>)

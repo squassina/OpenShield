@@ -13,7 +13,7 @@ O painel web (React + Vite + Tailwind CSS) se comunica com um BFF local em Node.
 3. [Variáveis de Ambiente e Persistência](#variáveis-de-ambiente-e-persistência)
 4. [Plugins e Arquitetura de Adaptadores](#plugins-e-arquitetura-de-adaptadores)
 5. [Preciso instalar algo no roteador OpenWrt ou nos hosts?](#preciso-instalar-algo-no-roteador-openwrt-ou-nos-hosts)
-6. [Guia por Serviço Suportado (16 templates)](#guia-por-serviço-suportado-16-templates)
+6. [Guia por Serviço Suportado (17 templates)](#guia-por-serviço-suportado-17-templates)
 7. [Configuração pela Interface Web](#configuração-pela-interface-web)
 8. [Endpoints de API, Ingestão LAN e Métricas](#endpoints-de-api-ingestão-lan-e-métricas)
 
@@ -174,7 +174,7 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 
 > **Atualização no Docker**: versões anteriores do `docker-compose.yml` ignoravam as variáveis de login, sessão, ingestão e `APP_URL`. Se elas já estiverem no seu `.env`, passam a valer após a atualização, e o painel pode começar a exigir login.
 
-> **Notas da versão**: a aplicação, a expiração com o serviço fora do ar e a remoção de bloqueios foram verificadas com OpenWrt 25.12.6 em uma máquina virtual (com e sem persistência UCI) e com AdGuard Home v1.0.1 e Pi-hole FTL v6.9 em contêineres. No AdGuard Home, uma mudança levou até 2 segundos para valer nas respostas DNS. **Não foram verificados**: OPNsense real, roteadores físicos e o descarte de tráfego real pelas regras. Teste primeiro em um equipamento que não esteja em produção.
+> **Notas da versão**: a aplicação, a expiração com o serviço fora do ar e a remoção de bloqueios foram verificadas em máquinas virtuais com OpenWrt 25.12.6 (com e sem persistência UCI), OPNsense 26.7 e MikroTik RouterOS 7.25.3, e em contêineres com AdGuard Home v1.0.1 e Pi-hole FTL v6.9. No AdGuard Home, uma mudança levou até 2 segundos para valer nas respostas DNS. O descarte de tráfego IPv4 real foi verificado no MikroTik, com tráfego encaminhado entre redes, e no OPNsense, em conexões para o próprio firewall. **Não foram verificados**: roteadores físicos. Teste primeiro em um equipamento que não esteja em produção.
 
 > **Atualização das credenciais e do Node**:
 > - Uma credencial do `.env` só é enviada ao serviço com o mesmo protocolo, host e porta da `_URL` correspondente. Se você definia apenas a senha, defina também a `_URL`, ou salve a senha na UI.
@@ -214,7 +214,7 @@ O OpenShield **não requer instalação de plugins externos via marketplace ou p
 - `openshield.ai.v1` — runtime de análise local-first (Ollama).
 - `openshield.event.v1` — esquema padronizado de eventos na LAN.
 
-Caso utilize um serviço que não esteja entre os 15 templates prontos, use o template **Outro Serviço (`custom-http`)** ou envie eventos diretamente por push HTTP para `/api/v1/ingest/events`.
+Caso utilize um serviço que não esteja entre os 16 templates prontos, use o template **Outro Serviço (`custom-http`)** ou envie eventos diretamente por push HTTP para `/api/v1/ingest/events`.
 
 ---
 
@@ -257,7 +257,7 @@ Você pode usar um usuário administrativo já existente ou criar um usuário de
 
 ---
 
-## Guia por Serviço Suportado (16 templates)
+## Guia por Serviço Suportado (17 templates)
 
 Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa estar habilitado no respectivo host:
 
@@ -274,7 +274,8 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
 | Serviço (`kind`) | Endpoints / Protocolo | O que configurar no host |
 | --- | --- | --- |
 | **OpenWrt Gateway** (`openwrt-rpcd`) | `POST /ubus` (`session.login`, `system.board`, `network.interface.dump`, `luci-rpc.getHostHints`) ou Node `/api/v1` | `rpcd` + `uhttpd-mod-ubus` ativos no OpenWrt (nativo com LuCI) e credencial RPC válida. |
-| **OPNsense / pfSense** (`opnsense-api`) | API REST (ex.: `/api/core/firmware/status`) | Crie um usuário no OPNsense (*System → Access → Users*) com permissão de leitura e gere **API Key + API Secret** (preencha Key no usuário e Secret na senha). |
+| **OPNsense** (`opnsense-api`) | API REST (ex.: `/api/core/firmware/status`) | Crie um usuário no OPNsense (*System → Access → Users*) com as permissões descritas em [Remoção de bloqueios temporários](#remoção-de-bloqueios-temporários) e gere **API Key + API Secret** (preencha Key no usuário e Secret na senha). |
+| **MikroTik RouterOS** (`mikrotik-rest`) | API REST do RouterOS v7 (`/rest/system/resource`, `/rest/ip/firewall/raw`, `/rest/ipv6/firewall/raw`) | Informe só o endereço do roteador (ex.: `https://192.168.88.1`) e o usuário criado em [Remoção de bloqueios temporários](#remoção-de-bloqueios-temporários). O OpenShield não importa dispositivos nem logs do MikroTik. |
 | **WireGuard / wg-easy** (`wireguard-vpn`) | HTTP REST (ex.: `/api/wireguard/client` na porta `51821`) | Se usar `wg-easy`, informe a URL da API e a senha administrativa configurada no contêiner. |
 | **Nginx Proxy Manager** (`nginx-proxy-manager`) | HTTP REST (ex.: `http://<IP>:81/api/`) | Informe usuário/e-mail ou token de API administrativo do Nginx Proxy Manager. |
 
@@ -368,6 +369,24 @@ Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), el
 
   Um usuário dedicado também precisa de `list write 'openshield-fw'` em `/etc/config/rpcd`. Essa permissão deixa o usuário alterar todo o firewall e a configuração do roteador. Sem a persistência UCI, remova as linhas de `uci` e `firewall`.
 
+- **OPNsense**: o OpenShield só inclui e retira endereços de um alias. Ele **não cria o alias nem a regra**, e recusa o bloqueio se um deles faltar. Antes de usar bloqueios:
+  1. Em *Firewall → Aliases*, crie o alias `openshield_blocked`, do tipo **Host(s)**, sem conteúdo. Esse tipo é salvo na configuração, então o bloqueio continua após reiniciar o OPNsense.
+  2. Em *Firewall → Rules*, crie uma regra sem interface (vale para todas), com ação **Block**, direção **In**, versão IPv4+IPv6, qualquer protocolo, origem `openshield_blocked` e qualquer destino. Aplique.
+  3. Dê ao usuário da API as permissões `Diagnostics: PF Table IP addresses`, `Firewall: Rules [new]`, `Diagnostics: Show States` e `System: Firmware` (usada na sincronização). A segunda deixa o usuário alterar todas as regras.
+
+  Ao bloquear, o OpenShield também encerra as conexões já abertas do endereço. Sem a permissão `Diagnostics: Show States`, o bloqueio vale só para conexões novas, e o detalhe da execução mostra um aviso.
+
+- **MikroTik**: cada bloqueio é uma regra `drop` em *IP → Firewall → Raw*, no topo da lista, com o comentário `openshield_<id>`. Ela vale também para conexões já abertas e continua após reiniciar o roteador. Requer RouterOS v7. Crie um usuário dedicado no terminal do roteador:
+
+  ```routeros
+  /user group add name=openshield policy=read,write,api,rest-api
+  /user add name=openshield group=openshield password=<senha>
+  ```
+
+  A política `write` deixa o usuário alterar quase toda a configuração do roteador. Limite de onde ele entra com `address=<IP do OpenShield>` no segundo comando. Prefira HTTPS (serviço `www-ssl`) com um certificado em que o OpenShield confie: em HTTP, a senha passa pela rede sem cifra.
+
+  Em modelos com switch que encaminha tráfego em hardware (*L3 Hardware Offloading*), esse tráfego pode não passar pelo firewall. Isso não foi testado.
+
 ### Manutenção com bloqueios ativos
 
 Estas ações primeiro removem os bloqueios reais afetados. Se alguma remoção não for confirmada, a ação é recusada com `409` (`BLOCK_OUTSTANDING` e os `blockIds`), e nenhuma configuração é alterada:
@@ -401,7 +420,41 @@ O que o script `scripts/check-openwrt.ts` faz:
 5. Confere cada etapa no console do roteador, sem depender do OpenShield: tabela `openshield`, firewall em execução (`fw4`) e configuração UCI.
 6. Remove a máquina virtual e os dados temporários, mesmo em caso de falha ou `Ctrl+C`.
 
-O resultado é `PASSED` com código de saída `0`, ou `FAILED` com o motivo e código `1`. Execute antes de lançar mudanças em `server/adapters/firewallAdapter.ts` ou na aplicação e remoção de bloqueios. O script não verifica OPNsense, servidores DNS nem o descarte de tráfego real.
+O resultado é `PASSED` com código de saída `0`, ou `FAILED` com o motivo e código `1`. Execute antes de lançar mudanças em `server/adapters/firewallAdapter.ts` ou na aplicação e remoção de bloqueios. O script não verifica servidores DNS nem o descarte de tráfego real.
+
+### Verificação com OPNsense real
+
+```bash
+npm run check:opnsense          # versão padrão do script
+npm run check:opnsense -- 26.7  # outra versão com imagem "nano" no site do OPNsense
+```
+
+Requisitos: os mesmos do OpenWrt, mais `bunzip2`, 2 GB de memória livre e 3,5 GB em disco. Com `/dev/kvm`, leva cerca de 4 minutos, além do download de 500 MB no primeiro uso.
+
+O script `scripts/check-opnsense.ts` inicia a imagem oficial em uma máquina virtual descartável e, pelo console, cria o alias, a regra e o usuário com as permissões [descritas acima](#remoção-de-bloqueios-temporários). Depois repete as etapas do OpenWrt e também:
+
+- abre conexões HTTP reais pela WAN para o próprio firewall: devem passar sem bloqueio, e ser descartadas com ele, inclusive em uma conexão já aberta;
+- exige que o OpenShield recuse o bloqueio enquanto a regra está desativada;
+- reinicia o OPNsense durante um bloqueio, e exige que ele continue valendo.
+
+A máquina virtual usa HTTP na interface web. O script não verifica HTTPS, IPv6 nem tráfego encaminhado entre redes.
+
+### Verificação com MikroTik real
+
+```bash
+npm run check:mikrotik            # versão padrão do script
+npm run check:mikrotik -- 7.24.8  # outra versão do RouterOS
+```
+
+Requisitos: os mesmos do OpenWrt, mais `unzip`. Com `/dev/kvm`, leva cerca de 3 minutos.
+
+O script `scripts/check-mikrotik.ts` inicia a imagem oficial CHR em uma máquina virtual descartável e cria o usuário com os comandos **lidos deste manual**. Depois repete as etapas do OpenWrt e também:
+
+- abre conexões TCP da WAN para um servidor na LAN, com FastTrack ativo: devem passar sem bloqueio, e parar com ele, inclusive em uma conexão já aberta;
+- apaga a regra no roteador, e exige que a sincronização a recrie;
+- reinicia o roteador durante um bloqueio, e exige que ele continue valendo.
+
+O script usa HTTP e não verifica HTTPS, IPv6 nem *L3 Hardware Offloading*.
 
 ---
 

@@ -997,7 +997,7 @@ export const en = {
     uciPersistTitle: 'OpenWrt UCI Persistence + Post-Reboot Reconciliation',
     uciPersistDesc: 'Auto-reconciliation on sync; optional UCI writes rules to /etc/config/firewall.',
     uciPersistLongDesc:
-      'During every OpenWrt/OPNsense gateway sync, OpenShield checks active firewall blocks and automatically re-applies any rule lost after a router reboot. Optionally enable persistent OpenWrt UCI writes to /etc/config/firewall.',
+      'During every OpenWrt/OPNsense/MikroTik gateway sync, OpenShield checks active firewall blocks and automatically re-applies any rule lost after a router reboot. Optionally enable persistent OpenWrt UCI writes to /etc/config/firewall.',
     reconciledAtLabel: 'Post-reboot reconciled at {{ts}}',
     multiGatewayFanout: 'Multi-Gateway Fanout ({{count}})',
     gwStatus: {
@@ -1183,7 +1183,7 @@ export const en = {
     addServiceTitle: 'Add Service',
     addServiceSteps:
       '1. Pick a service · 2. Fill in the displayed fields (URLs and passwords can be left blank for later) · 3. Save service.',
-    catAll: 'All (16)',
+    catAll: 'All (17)',
     catDns: 'DNS & Blocking',
     catNetwork: 'Network, VPN & Proxy',
     catSecurity: 'IDS, SIEM & Intel',
@@ -1294,11 +1294,18 @@ export const en = {
         secretLabel: 'ubus Password / Token (write-only)',
       },
       'opnsense-api': {
-        label: 'OPNsense / pfSense',
+        label: 'OPNsense',
         shortDesc: 'Perimeter firewall, VLANs, and state via REST API',
         usernameLabel: 'API Key (user)',
         usernamePlaceholder: 'Paste API Key generated in OPNsense',
         secretLabel: 'API Secret (write-only)',
+      },
+      'mikrotik-rest': {
+        label: 'MikroTik RouterOS',
+        shortDesc: 'Router / Firewall with RouterOS v7 via REST API',
+        usernameLabel: 'RouterOS user',
+        usernamePlaceholder: 'e.g. openshield',
+        secretLabel: 'RouterOS password (write-only)',
       },
       'wireguard-vpn': {
         label: 'WireGuard / wg-easy',
