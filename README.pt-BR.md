@@ -66,9 +66,9 @@ Consulte o [roadmap](PLAN.md) para acompanhar o trabalho e as lacunas conhecidas
 ## Explorar e contribuir
 
 - [Manual de instalação e operação](docs/MANUAL.md) — pré-requisitos, configuração com Docker Compose, credenciais, integrações e operação.
-- [Guia para desenvolvedores](docs/DEVELOPMENT.md) — arquitetura, desenvolvimento local e comandos de teste.
+- [Guia para desenvolvedores](docs/DEVELOPMENT.pt-BR.md) — arquitetura, desenvolvimento local e comandos de teste.
 - [Roadmap](PLAN.md)
-- [Política de segurança](SECURITY.md)
+- [Política de segurança](SECURITY.pt-BR.md)
 
 As contribuições devem preservar os invariantes de segurança e persistência descritos em [AGENTS.md](AGENTS.md). Abra uma issue para discutir mudanças substanciais antes de enviar um pull request.
 
