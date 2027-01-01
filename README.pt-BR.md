@@ -8,7 +8,7 @@
 
 O OpenShield reúne sinais das ferramentas de rede que você já utiliza. Correlaciona eventos relacionados em incidentes e permite que um administrador aplique bloqueios temporários em serviços DNS e gateways compatíveis — com níveis explícitos de autonomia, expiração e reversão.
 
-[**Abrir demonstração**](https://ricardo.squassina.ia.br/OpenShield/) · [Visão geral do produto](https://ricardo.squassina.ia.br/articles/openshield/) · [Manual de instalação e operação](docs/MANUAL.md)
+[**Abrir demonstração**](https://ricardo.squassina.ia.br/OpenShield/) · [Visão geral do produto (em inglês)](https://ricardo.squassina.ia.br/en/articles/openshield/) · [Manual de instalação e operação](docs/MANUAL.md)
 
 > A demonstração utiliza dados fictícios e é somente para leitura. Ela não se conecta à sua rede.
 
