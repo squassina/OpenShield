@@ -133,8 +133,12 @@ export async function checkBlocks(router: {
   const assertApplied = async (block: ActionExecution) => {
     assert.equal(block.status, 'verified');
     assert.equal(block.enforcementMode, 'live');
+    assert.doesNotMatch(block.verificationDetail, /Atenção/);
     await router.assertBlocked();
   };
+
+  // If this passes without a block, it proves nothing later.
+  await assert.rejects(router.assertBlocked, assert.AssertionError, 'assertBlocked must fail while there is no block');
 
   const { execution: expiring } = await api<Reply>('POST', '/api/v1/router-access/try/block', { ttlSeconds: 60 });
   await assertApplied(expiring);
@@ -165,7 +169,7 @@ export async function checkBlocks(router: {
   log('Manual rollback removed the block');
 }
 
-async function cleanUp(): Promise<void> {
+export async function cleanUp(): Promise<void> {
   serial?.destroy();
   vm?.kill('SIGKILL');
   await server?.stop();

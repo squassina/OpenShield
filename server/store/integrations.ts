@@ -1,9 +1,7 @@
 import type { IntegrationAdapter, ServiceProviderMode, WorkspaceState } from '../../src/types/openshield.ts';
-import { gatewayStatusRequest } from '../adapters/firewallAdapter.ts';
-import { boundedFetchJson } from '../adapters/httpClient.ts';
 import { isSameDestination } from '../credentials.ts';
 import { SECRET_FIELD_PATTERN } from './shared.ts';
-import { SyncStore } from './sync.ts';
+import { readLiveService, SyncStore } from './sync.ts';
 
 /** Adds, configures, tests and removes the connected services. */
 export abstract class IntegrationStore extends SyncStore {
@@ -218,51 +216,37 @@ export abstract class IntegrationStore extends SyncStore {
 
     const startedAt = Date.now();
     try {
-      const request =
-        adapter.kind === 'mikrotik-rest' || adapter.kind === 'opnsense-api'
-          ? gatewayStatusRequest(adapter.kind, url, moved ? {} : this.getCredential(adapter))
-          : { url, headers: undefined };
-      const res = await boundedFetchJson(request.url, { headers: request.headers, timeoutMs: adapter.timeoutMs || 5000 });
+      // A credential never follows the service to a new destination.
+      await readLiveService(adapter, url, moved ? {} : this.getCredential(adapter));
       const latencyMs = Math.max(1, Date.now() - startedAt);
-      if (!res.ok) {
-        if (moved) {
-          adapter.status = 'unavailable';
-          adapter.lastLatencyMs = undefined;
-          adapter.lastLiveCheckMessage = `Endpoint respondeu HTTP ${res.status}; credencial e endpoint anteriores foram mantidos.`;
-        } else {
-          applyUrl();
-        }
-      } else {
-        applyUrl();
-      }
+      applyUrl();
       adapter.mode = 'live';
-      adapter.status = res.ok ? 'connected' : 'unavailable';
+      adapter.status = 'connected';
       adapter.lastHeartbeatAt = new Date().toISOString();
-      adapter.lastLatencyMs = res.ok ? latencyMs : undefined;
-      adapter.lastLiveCheckMessage = res.ok
-        ? `Conexão real verificada (HTTP ${res.status} · ${latencyMs} ms) dentro do timeout de 5s.`
-        : `Endpoint respondeu HTTP ${res.status}; verifique rota/credenciais em Configurações.`;
-
-      if (res.ok) {
-        this.recordAggregatedLatencySample(adapter.lastHeartbeatAt);
-      }
-
+      adapter.lastLatencyMs = latencyMs;
+      adapter.lastLiveCheckMessage = `Conexão real verificada (${latencyMs} ms).`;
+      this.recordAggregatedLatencySample(adapter.lastHeartbeatAt);
       this.addAudit({
         eventType: 'integration.registered',
         actor: this.currentActor().actor,
         role: this.currentActor().role,
         targetId: adapter.id,
-        outcome: res.ok ? 'success' : 'denied',
+        outcome: 'success',
         detail: `Integração "${adapter.name}" configurada para API Real (${url}): ${adapter.lastLiveCheckMessage}`,
       });
       this.notify();
       return { state: this.getState(), diagnostic: adapter.lastLiveCheckMessage };
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'Falha de rede ao alcançar endpoint real.';
+      if (!moved) applyUrl();
       adapter.mode = 'live';
       adapter.status = 'unavailable';
       adapter.lastLatencyMs = undefined;
-      adapter.lastLiveCheckMessage = `${reason} (Mantido em modo API Real sem interromper o gateway.)`;
+      adapter.lastLiveCheckMessage = `${reason} ${
+        moved
+          ? '(Endereço e credencial anteriores mantidos. Para trocar, salve o novo endereço e a senha em Configurações.)'
+          : '(Mantido em modo API Real sem interromper o gateway.)'
+      }`;
       this.addAudit({
         eventType: 'integration.registered',
         actor: this.currentActor().actor,

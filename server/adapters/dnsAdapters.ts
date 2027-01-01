@@ -246,7 +246,8 @@ export async function syncAdguardLive(
     }>;
   }>(`${baseUrl}/control/querylog?limit=100`, { headers, timeoutMs: 5000 });
 
-  const entries = Array.isArray(qlogRes.data.data) ? qlogRes.data.data : [];
+  const entries = qlogRes.ok && Array.isArray(qlogRes.data.data) ? qlogRes.data.data : [];
+  const logError = qlogRes.ok ? '' : `registro de consultas não lido: HTTP ${qlogRes.status}`;
   const grouped = new Map<string, DnsInsight>();
   const clientStatsMap = new Map<string, ClientQueryStats>();
 
@@ -317,7 +318,7 @@ export async function syncAdguardLive(
     eventType: 'dns.query',
     severity: 'info',
     dataSource: 'live',
-    summary: `Sincronização real AdGuard Home (${statusRes.data.version ?? 'v0'}): ${entries.length} registros lidos do querylog.`,
+    summary: `Sincronização real AdGuard Home (${statusRes.data.version ?? 'v0'}): ${logError || `${entries.length} registros lidos do querylog`}.`,
     payload: {
       running: Boolean(statusRes.data.running),
       sampleCount: entries.length,
@@ -328,7 +329,7 @@ export async function syncAdguardLive(
     events: [event],
     insights,
     clientStats: [...clientStatsMap.values()],
-    summaryNote: `AdGuard Home sincronizado (${entries.length} consultas recentes).`,
+    summaryNote: `AdGuard Home sincronizado (${logError || `${entries.length} consultas recentes`}).`,
   };
 }
 

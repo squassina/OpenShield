@@ -11,6 +11,8 @@ import fs from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import path from 'node:path';
 import { findFreePort } from '../tests/helpers/testServer.ts';
+import { applyFirewallRuleLive, rollbackFirewallRuleLive } from '../server/adapters/firewallAdapter.ts';
+import type { IntegrationAdapter } from '../src/types/openshield.ts';
 import { ROOT, api, checkBlocks, log, onConsole, runCheck, startOpenShield, startVm, waitFor } from './gatewayVm.ts';
 
 const VERSION = process.argv[2] ?? '7.25.3';
@@ -127,6 +129,20 @@ await runCheck(`RouterOS ${VERSION}`, async () => {
     fetch(`http://127.0.0.1:${lanPort}/`, { signal: AbortSignal.timeout(2000) }).then(() => true, () => false);
   await waitFor('RouterOS web server', 60, isUp);
   await assertRemoved();
+
+  const gateway = {
+    id: 'gw', name: 'MikroTik VM', kind: 'mikrotik-rest', domain: 'gateway', mode: 'live',
+    liveEndpointUrl: `http://127.0.0.1:${lanPort}`,
+  } as IntegrationAdapter;
+  const credential = () => ({ username: 'openshield', secret: PASSWORD });
+  const ipv6 = { executionId: 'ipv6', targetIp: '2001:db8::1', actionType: 'nftables_temp_drop' } as const;
+  const gatewayResults = await applyFirewallRuleLive([gateway], ipv6, credential);
+  assert.equal(gatewayResults[0].status, 'applied', gatewayResults[0].detail);
+  assert.equal(await onRouter('/ipv6 firewall raw print count-only where comment="openshield_ipv6" action=drop'), '1');
+  const [removed] = await rollbackFirewallRuleLive([gateway], { ...ipv6, gatewayResults }, credential);
+  assert.equal(removed.status, 'rolled_back', removed.detail);
+  assert.equal(await onRouter('/ipv6 firewall raw print count-only where comment~"openshield_"'), '0');
+  log('IPv6 rule added and removed');
 
   await startOpenShield(
     { name: 'MikroTik VM', kind: 'mikrotik-rest', liveEndpointUrl: `http://127.0.0.1:${lanPort}` },

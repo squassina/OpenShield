@@ -9,7 +9,7 @@ export interface SecondarySyncResult {
   summaryNote: string;
 }
 
-function buildAuthHeaders(credentials?: { username?: string; secret?: string }): Record<string, string> {
+export function buildAuthHeaders(credentials?: { username?: string; secret?: string }): Record<string, string> {
   const headers: Record<string, string> = {};
   if (credentials?.username && credentials?.secret) {
     headers.Authorization = `Basic ${Buffer.from(`${credentials.username}:${credentials.secret}`).toString('base64')}`;

@@ -72,3 +72,20 @@ it('simulates offline, lost replies and unknown hosts', async () => {
   await expect(push('http://dns.test')).rejects.toThrow();
   await expect(push('http://other.test')).rejects.toThrow();
 });
+
+// Without this, a request that forgets its credential passes every test and fails on the real device.
+it.each([
+  ['openwrt', '/ubus', { params: ['no-session', 'file', 'exec', { command: 'nft', params: ['add', 'table', 'inet', 'openshield'] }] }],
+  ['opnsense', '/api/firewall/filter/search_rule', {}],
+  ['mikrotik', '/rest/system/resource', undefined],
+  ['pihole', '/api/stats/summary', undefined],
+  ['adguard', '/control/status', undefined],
+  ['technitium', '/api/blocked/list', undefined],
+] as const)('refuses a request without a credential on %s', async (fake, path, body) => {
+  network.add(fake, 'http://gw.test');
+  const res = await network.fetch(`http://gw.test${path}`, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) });
+  const json = (await res.json()) as { result?: [number]; status?: string };
+  // ubus and Technitium refuse with HTTP 200.
+  const refused = [401, 403].includes(res.status) || json.result?.[0] === 6 || json.status === 'invalid-token';
+  expect(refused, `The fake ${fake} accepts requests that the real one refuses. Check the credential in fakeGateways.ts.`).toBe(true);
+});

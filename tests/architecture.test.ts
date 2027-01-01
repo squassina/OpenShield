@@ -14,6 +14,9 @@ const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclud
 const RAW_FETCH = /(?<![\w.])(?:globalThis\.)?fetch\(/g;
 const IP_AS_TEXT = /\b(\w+)\.includes\(\s*(?:\w+\.)*\w*(?:ip|Ip|IP)\s*\)/g;
 const EMPTY_CATCH = /\bcatch\s*(?:\([^)]*\)\s*)?\{(?:\s|\/\/[^\n]*)*\}|\.catch\(\(\w*\) => (?:\{\s*\}|undefined|null)\)/g;
+// A device request whose reply nobody reads. The lookbehind skips `const reply =\n  await ...`.
+const IGNORED_REPLY =
+  /(?<=[;{}]\s*(?:\/\/[^\n]*\n\s*)*)(?:await|void)\s+(?:boundedFetch(?:Json|Text)|fetchWithoutRedirect|callUbus|runOpenWrtCommand)\b/g;
 
 /** Each match as `file:line`, except the ones that `allowed` accepts. */
 function find(pattern: RegExp, source: string, file: string, allowed: (match: RegExpMatchArray) => boolean = () => false) {
@@ -30,7 +33,7 @@ const isAddressList = (match: RegExpMatchArray) => match[1] === 'addresses';
 // Existing empty catch blocks. Lower a number when you remove one. Never raise it.
 const EMPTY_CATCH_BASELINE: Record<string, number> = {
   'server/adapters/dnsAdapters.ts': 6,
-  'server/adapters/firewallAdapter.ts': 2,
+  'server/adapters/firewallAdapter.ts': 1,
   'server/adapters/openwrtAdapter.ts': 2,
   'server/hostMetrics.ts': 3,
   'server/persistence.ts': 2,
@@ -43,6 +46,21 @@ const EMPTY_CATCH_BASELINE: Record<string, number> = {
   'src/components/PoliciesAuditView.tsx': 1,
   'src/components/SettingsView.tsx': 1,
   'src/lib/theme.ts': 2,
+};
+
+// Existing requests with an ignored reply. Lower a number when you remove one. Never raise it.
+const IGNORED_REPLY_BASELINE: Record<string, number> = {
+  'server/adapters/dnsAdapters.ts': 1,
+  'server/adapters/firewallAdapter.ts': 1,
+};
+
+const countByFile = (places: string[]) => {
+  const found: Record<string, number> = {};
+  for (const place of places) {
+    const file = place.split(':')[0];
+    found[file] = (found[file] ?? 0) + 1;
+  }
+  return found;
 };
 
 describe('source rules', () => {
@@ -61,6 +79,13 @@ describe('source rules', () => {
       expect(find(EMPTY_CATCH, bad, 'x'), bad).toHaveLength(1);
     }
     expect(find(EMPTY_CATCH, 'catch (err) {\n  // Why\n  throw err;\n}', 'x')).toEqual([]);
+
+    for (const bad of ['a();\n  await boundedFetchJson(url);', '{\n  // Why\n  await callUbus(url, token);', '} void boundedFetchJson<T>(url);']) {
+      expect(find(IGNORED_REPLY, bad, 'x'), bad).toHaveLength(1);
+    }
+    for (const good of ['a();\n  const res = await callUbus(url);', 'a();\n  const res =\n    await boundedFetchJson(url);', '{ return await callUbus(url); }']) {
+      expect(find(IGNORED_REPLY, good, 'x'), good).toEqual([]);
+    }
   });
 
   it('keep every backend request behind fetchWithoutRedirect', () => {
@@ -79,14 +104,17 @@ describe('source rules', () => {
   });
 
   it('add no new catch block that hides an error', () => {
-    const found: Record<string, number> = {};
-    for (const place of scan(EMPTY_CATCH, () => true)) {
-      const file = place.split(':')[0];
-      found[file] = (found[file] ?? 0) + 1;
-    }
     expect(
-      found,
+      countByFile(scan(EMPTY_CATCH, () => true)),
       'An empty catch reports a failure as success. Rethrow the error, return a failed result, or record a warning that the user sees.',
     ).toEqual(EMPTY_CATCH_BASELINE);
+  });
+
+  it('read the reply of every request to a device', () => {
+    const places = scan(IGNORED_REPLY, (file) => file.startsWith('server'));
+    expect(
+      countByFile(places),
+      `These requests return HTTP errors and exit codes instead of throwing, so an ignored reply reports a failure as success. Check ok, status or code. Found: ${places.join(', ')}`,
+    ).toEqual(IGNORED_REPLY_BASELINE);
   });
 });

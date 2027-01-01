@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { applyFirewallRuleLive } from '../server/adapters/firewallAdapter.ts';
 import { parseProtectedIps } from '../server/protectedAddresses.ts';
 import { OpenShieldStore } from '../server/openshieldStore.ts';
 import { SqlitePersistence } from '../server/persistence.ts';
@@ -12,7 +13,7 @@ import type {
   IntegrationAdapter,
   WorkspaceState,
 } from '../src/types/openshield.ts';
-import { FakeNetwork } from './helpers/fakeGateways.ts';
+import { type FakeGateway, type FakeKind, FakeNetwork } from './helpers/fakeGateways.ts';
 
 const IP = '203.0.113.7';
 const DOMAIN = 'ads.test';
@@ -290,6 +291,43 @@ it.each([
   const store = startWith([service('gw-x', kind, url)], [block({ gatewayResults: [result('gw-x')] })]);
   const { result: synced } = await store.syncIntegration('gw-x');
   expect(synced.message).toContain('Aviso firewall: ');
+});
+
+describe('a sync of a verified block that no longer works', () => {
+  type Sabotage = [name: string, fake: FakeKind, kind: string, sabotage: (gateway: FakeGateway) => void];
+  const detected: Sabotage[] = [
+    ['OpenWrt lost its rules', 'openwrt', 'openwrt-rpcd', (gw) => (gw.nftRules = null)],
+    ['OPNsense lost the address', 'opnsense', 'opnsense-api', (gw) => gw.alias.clear()],
+    ['MikroTik lost the rule', 'mikrotik', 'mikrotik-rest', (gw) => gw.mikrotikRules.ip.shift()],
+    ['MikroTik has the rule disabled', 'mikrotik', 'mikrotik-rest', (gw) => (gw.mikrotikRules.ip[0].disabled = 'true')],
+    ['OpenWrt lost only the forward rule', 'openwrt', 'openwrt-rpcd', (gw) => gw.nftRules!.pop()],
+    ['OPNsense has the block rule disabled', 'opnsense', 'opnsense-api', (gw) => (gw.opnsenseRules[0].enabled = '0')],
+    ['MikroTik has a rule for another address', 'mikrotik', 'mikrotik-rest', (gw) => (gw.mikrotikRules.ip[0]['src-address'] = '192.0.2.9')],
+    ['MikroTik has a rule that accepts', 'mikrotik', 'mikrotik-rest', (gw) => (gw.mikrotikRules.ip[0].action = 'accept')],
+  ];
+
+  const check = async (fake: FakeKind, kind: string, sabotage: Sabotage[3]) => {
+    const gateway = network.add(fake, 'http://gw.test');
+    gateway.mikrotikRules.ip = [];
+    gateway.override = (path) => (path === '/' ? { json: {} } : undefined);
+    const adapter = service('gw-x', kind, 'http://gw.test');
+    const target = { executionId: 'act-1', targetIp: IP, actionType: 'nftables_temp_drop' } as const;
+    const gatewayResults = await applyFirewallRuleLive([adapter], target, () => ({ username: 'user', secret: 'secret' }));
+    if (gatewayResults[0].status !== 'applied') throw new Error(gatewayResults[0].detail);
+    const store = startWith([adapter], [block({ gatewayResults })]);
+    const intact = (await store.syncIntegration('gw-x')).result.message;
+    sabotage(gateway);
+    const broken = (await store.syncIntegration('gw-x')).result.message;
+    return { intact, broken };
+  };
+  const REPORTED = /regra\(s\) de firewall reconciliada\(s\)|Aviso firewall/;
+  const why = 'The block drops nothing, but the sync reported no problem. Compare every field that makes the rule drop traffic.';
+
+  it.each(detected)('tells that %s', async (_name, fake, kind, sabotage) => {
+    const { intact, broken } = await check(fake, kind, sabotage);
+    expect(intact).not.toMatch(REPORTED);
+    expect(broken, why).toMatch(REPORTED);
+  });
 });
 
 describe('a firewall block on two gateways', () => {

@@ -308,7 +308,7 @@ Abaixo está o que cada adaptador consome em modo **API Real** e o que precisa e
    - Você pode salvar em **Simulador Mock** deixando URL e senha em branco para preencher depois, ou preencher imediatamente e escolher **API Real**.
 2. **Editar ou Deletar (`Configurações → Serviços e Endpoints Configurados`)**:
    - Todos os serviços salvos ficam listados para edição de URL, site, modo (`Mock` ↔ `API Real`), rotação/remoção de credenciais ou exclusão.
-   - Use **Testar e Ativar API Real** para validar conectividade e medir a latência real (`timeout` de 5s).
+   - Use **Testar e Ativar API Real** para fazer a mesma leitura da sincronização, com a credencial salva, e medir a latência real. Uma URL com outro protocolo, host ou porta é testada sem a credencial. Se ela exigir senha, salve o novo endereço e a senha em Configurações.
 3. **Dispositivos (`Dispositivos e Topologia`)**:
    - Cadastre dispositivos manualmente (sem limite fixo) ou descubra automaticamente via sincronização do **OpenWrt**.
 4. **Monitoramento (`Visão Geral` e `Gateway e Integrações`)**:
@@ -374,7 +374,7 @@ Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), el
   2. Em *Firewall → Rules*, crie uma regra sem interface (vale para todas), com ação **Block**, direção **In**, versão IPv4+IPv6, qualquer protocolo, origem `openshield_blocked` e qualquer destino. Mantenha a opção **Quick** ligada (é o padrão): sem ela, uma regra seguinte pode liberar o tráfego, e o OpenShield recusa o bloqueio. Ele também recusa uma regra com agenda (*Schedule*) ou que só valha para pacotes com certa marca, prioridade ou TOS. Aplique.
   3. Dê ao usuário da API as permissões `Diagnostics: PF Table IP addresses`, `Firewall: Rules [new]`, `Diagnostics: Show States` e `System: Firmware` (usada na sincronização). A segunda deixa o usuário alterar todas as regras.
 
-  Ao bloquear, o OpenShield também encerra as conexões já abertas do endereço. Se isso falhar, por exemplo sem a permissão `Diagnostics: Show States`, o bloqueio vale só para conexões novas, e o detalhe da execução mostra um aviso.
+  Ao bloquear, o OpenShield também encerra as conexões já abertas do endereço. Se isso falhar, por exemplo sem a permissão `Diagnostics: Show States`, o bloqueio vale só para conexões novas, e o detalhe da execução mostra um aviso. Se a regra for desativada ou apagada durante um bloqueio, a sincronização mostra um aviso, mas a execução continua como verificada.
 
 - **MikroTik**: cada bloqueio é uma regra `drop` em *IP → Firewall → Raw*, no topo da lista, com o comentário `openshield_<id>`. Ela vale também para conexões já abertas e continua após reiniciar o roteador. Requer RouterOS v7. Crie um usuário dedicado no terminal do roteador:
 
