@@ -1,3 +1,5 @@
+[English](DEVELOPMENT.md) · [Português (Brasil)](DEVELOPMENT.pt-BR.md)
+
 # Developer Guide
 
 This document covers the repository layout, local development and automated checks. For deployment, credentials, integrations and day-to-day operation, see the [installation and operations manual](MANUAL.md).

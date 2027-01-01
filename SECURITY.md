@@ -1,3 +1,5 @@
+[English](SECURITY.md) · [Português (Brasil)](SECURITY.pt-BR.md)
+
 # Security
 
 OpenShield stores credentials for your network and can change firewall rules, so security reports matter here.
