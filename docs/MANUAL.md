@@ -174,7 +174,7 @@ A maior parte das URLs, portas, usuários e senhas é configurada **diretamente 
 
 > **Atualização no Docker**: versões anteriores do `docker-compose.yml` ignoravam as variáveis de login, sessão, ingestão e `APP_URL`. Se elas já estiverem no seu `.env`, passam a valer após a atualização, e o painel pode começar a exigir login.
 
-> **Notas da versão**: a aplicação, a expiração com o serviço fora do ar e a remoção de bloqueios foram verificadas em máquinas virtuais com OpenWrt 25.12.6 (com e sem persistência UCI), OPNsense 26.7 e MikroTik RouterOS 7.25.3, e em contêineres com AdGuard Home v1.0.1 e Pi-hole FTL v6.9. No AdGuard Home, uma mudança levou até 2 segundos para valer nas respostas DNS. O descarte de tráfego IPv4 real foi verificado no MikroTik, com tráfego encaminhado entre redes, e no OPNsense, em conexões para o próprio firewall. **Não foram verificados**: roteadores físicos. Teste primeiro em um equipamento que não esteja em produção.
+> **Notas da versão**: a aplicação, a expiração com o serviço fora do ar e a remoção de bloqueios foram verificadas em máquinas virtuais com OpenWrt 25.12.6 (com e sem persistência UCI), OPNsense 26.1.6 e 26.7, e MikroTik RouterOS 7.25.3, e em contêineres com AdGuard Home v1.0.1 e Pi-hole FTL v6.9. No AdGuard Home, uma mudança levou até 2 segundos para valer nas respostas DNS. O descarte de tráfego IPv4 real foi verificado no MikroTik, com tráfego encaminhado entre redes, e no OPNsense, em conexões para o próprio firewall. **Não foram verificados**: roteadores físicos. Teste primeiro em um equipamento que não esteja em produção.
 
 > **Atualização das credenciais e do Node**:
 > - Uma credencial do `.env` só é enviada ao serviço com o mesmo protocolo, host e porta da `_URL` correspondente. Se você definia apenas a senha, defina também a `_URL`, ou salve a senha na UI.
@@ -371,10 +371,10 @@ Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), el
 
 - **OPNsense**: o OpenShield só inclui e retira endereços de um alias. Ele **não cria o alias nem a regra**, e recusa o bloqueio se um deles faltar. Antes de usar bloqueios:
   1. Em *Firewall → Aliases*, crie o alias `openshield_blocked`, do tipo **Host(s)**, sem conteúdo. Esse tipo é salvo na configuração, então o bloqueio continua após reiniciar o OPNsense.
-  2. Em *Firewall → Rules*, crie uma regra sem interface (vale para todas), com ação **Block**, direção **In**, versão IPv4+IPv6, qualquer protocolo, origem `openshield_blocked` e qualquer destino. Aplique.
+  2. Em *Firewall → Rules*, crie uma regra sem interface (vale para todas), com ação **Block**, direção **In**, versão IPv4+IPv6, qualquer protocolo, origem `openshield_blocked` e qualquer destino. Mantenha a opção **Quick** ligada (é o padrão): sem ela, uma regra seguinte pode liberar o tráfego, e o OpenShield recusa o bloqueio. Aplique.
   3. Dê ao usuário da API as permissões `Diagnostics: PF Table IP addresses`, `Firewall: Rules [new]`, `Diagnostics: Show States` e `System: Firmware` (usada na sincronização). A segunda deixa o usuário alterar todas as regras.
 
-  Ao bloquear, o OpenShield também encerra as conexões já abertas do endereço. Sem a permissão `Diagnostics: Show States`, o bloqueio vale só para conexões novas, e o detalhe da execução mostra um aviso.
+  Ao bloquear, o OpenShield também encerra as conexões já abertas do endereço. Se isso falhar, por exemplo sem a permissão `Diagnostics: Show States`, o bloqueio vale só para conexões novas, e o detalhe da execução mostra um aviso.
 
 - **MikroTik**: cada bloqueio é uma regra `drop` em *IP → Firewall → Raw*, no topo da lista, com o comentário `openshield_<id>`. Ela vale também para conexões já abertas e continua após reiniciar o roteador. Requer RouterOS v7. Crie um usuário dedicado no terminal do roteador:
 
@@ -425,8 +425,8 @@ O resultado é `PASSED` com código de saída `0`, ou `FAILED` com o motivo e c�
 ### Verificação com OPNsense real
 
 ```bash
-npm run check:opnsense          # versão padrão do script
-npm run check:opnsense -- 26.7  # outra versão com imagem "nano" no site do OPNsense
+npm run check:opnsense            # versão padrão do script
+npm run check:opnsense -- 26.1.6  # outra versão com imagem "nano" no site do OPNsense
 ```
 
 Requisitos: os mesmos do OpenWrt, mais `bunzip2`, 2 GB de memória livre e 3,5 GB em disco. Com `/dev/kvm`, leva cerca de 4 minutos, além do download de 500 MB no primeiro uso.
@@ -434,7 +434,7 @@ Requisitos: os mesmos do OpenWrt, mais `bunzip2`, 2 GB de memória livre e 3,5 G
 O script `scripts/check-opnsense.ts` inicia a imagem oficial em uma máquina virtual descartável e, pelo console, cria o alias, a regra e o usuário com as permissões [descritas acima](#remoção-de-bloqueios-temporários). Depois repete as etapas do OpenWrt e também:
 
 - abre conexões HTTP reais pela WAN para o próprio firewall: devem passar sem bloqueio, e ser descartadas com ele, inclusive em uma conexão já aberta;
-- exige que o OpenShield recuse o bloqueio enquanto a regra está desativada;
+- exige que o OpenShield recuse o bloqueio enquanto a regra está desativada ou sem a opção *Quick*;
 - reinicia o OPNsense durante um bloqueio, e exige que ele continue valendo.
 
 A máquina virtual usa HTTP na interface web. O script não verifica HTTPS, IPv6 nem tráfego encaminhado entre redes.

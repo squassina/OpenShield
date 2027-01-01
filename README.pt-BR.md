@@ -52,7 +52,7 @@ Os recursos disponíveis variam conforme o serviço integrado. Consulte o [manua
 
 O OpenShield está em desenvolvimento ativo. Testes automatizados de TypeScript e Python são executados no CI.
 
-**A validação em hardware real ainda está incompleta.** Os bloqueios foram verificados no OpenWrt 25.12.6, no OPNsense 26.7 e no MikroTik RouterOS 7.25.3 em máquinas virtuais, e no AdGuard Home e Pi-hole executados em contêineres. O descarte de tráfego IPv4 real foi verificado só em máquinas virtuais: no MikroTik, com tráfego encaminhado entre redes, e no OPNsense, em conexões para o próprio firewall. Roteadores físicos ainda não foram validados.
+**A validação em hardware real ainda está incompleta.** Os bloqueios foram verificados no OpenWrt 25.12.6, no OPNsense 26.1.6 e 26.7, e no MikroTik RouterOS 7.25.3 em máquinas virtuais, e no AdGuard Home e Pi-hole executados em contêineres. O descarte de tráfego IPv4 real foi verificado só em máquinas virtuais: no MikroTik, com tráfego encaminhado entre redes, e no OPNsense, em conexões para o próprio firewall. Roteadores físicos ainda não foram validados.
 
 Outras limitações importantes:
 

@@ -52,7 +52,7 @@ Integration capabilities vary by service. See the [operations manual](docs/MANUA
 
 OpenShield is under active development. Automated TypeScript and Python tests run in CI.
 
-**Hardware validation is incomplete.** Blocks have been checked against OpenWrt 25.12.6, OPNsense 26.7 and MikroTik RouterOS 7.25.3 in virtual machines, and against AdGuard Home and Pi-hole running in containers. Dropping of real IPv4 traffic has been checked in virtual machines only: on MikroTik for traffic forwarded between networks, and on OPNsense for connections to the firewall itself. Physical routers have not yet been validated.
+**Hardware validation is incomplete.** Blocks have been checked against OpenWrt 25.12.6, OPNsense 26.1.6 and 26.7, and MikroTik RouterOS 7.25.3 in virtual machines, and against AdGuard Home and Pi-hole running in containers. Dropping of real IPv4 traffic has been checked in virtual machines only: on MikroTik for traffic forwarded between networks, and on OPNsense for connections to the firewall itself. Physical routers have not yet been validated.
 
 Other important limitations:
 

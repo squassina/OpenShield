@@ -5,8 +5,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
-import { Agent, get as httpGet } from 'node:http';
+import { connect } from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -76,7 +77,8 @@ async function getImage(): Promise<string> {
   const image = path.join(ROOT, 'node_modules/.cache/opnsense', name);
   if (fs.existsSync(image)) return image;
 
-  const base = 'https://pkg.opnsense.org/releases/mirror';
+  // Releases are grouped by major version: 26.1.6 is in 26.1.
+  const base = `https://pkg.opnsense.org/releases/${VERSION.split('.').slice(0, 2).join('.')}`;
   const get = async (file: string) => {
     const res = await fetch(`${base}/${file}`);
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} for ${base}/${file}`);
@@ -157,26 +159,41 @@ await runCheck(`OPNsense ${VERSION}`, async () => {
       async (res) => (await res.text()) !== '',
       () => false,
     );
-  /** Like `reaches`, but always on the same connection, so it also uses the one opened before a block. */
-  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
-  const openConnectionWorks = () =>
-    new Promise<boolean>((resolve) => {
-      const request = httpGet({ port: wanPort, host: '127.0.0.1', agent, timeout: 3000 }, (res) => {
-        res.resume().on('end', () => resolve(true));
-      });
-      request.on('timeout', () => request.destroy());
-      request.on('error', () => resolve(false));
-    });
+  /**
+   * Opens a connection, proves that it works, and starts one more request on it. The server waits for the rest of that
+   * request, so it does not close the connection. The result sends the rest, and tells if the server answered.
+   */
+  const openConnection = async () => {
+    const request = 'HEAD / HTTP/1.1\r\nHost: router\r\n';
+    const socket = connect(wanPort, '127.0.0.1').on('error', () => undefined).resume();
+    const answers = (text: string) => {
+      socket.write(text);
+      return once(socket, 'data', { signal: AbortSignal.timeout(3000) }).then(() => true, () => false);
+    };
+    assert(await answers(`${request}\r\n`), 'a new connection must work without a block');
+    socket.write(request);
+    return async () => {
+      assert(!socket.destroyed, 'the router closed the connection, so it cannot show what a block does');
+      const answered = await answers('\r\n');
+      socket.destroy();
+      return answered;
+    };
+  };
+  let finishOpenRequest: (() => Promise<boolean>) | undefined;
   const addresses = () => onRouter(`pfctl -t ${ALIAS} -T show`);
   const assertBlocked = async () => {
     assert.equal(await addresses(), IP);
-    assert.equal(await openConnectionWorks(), false, 'a connection opened before the block must end');
+    if (finishOpenRequest) {
+      assert.equal(await finishOpenRequest(), false, 'a connection opened before the block must stop');
+      finishOpenRequest = undefined;
+    }
     assert.equal(await reaches(wanPort), false, 'traffic from the blocked address must be dropped');
   };
   const assertRemoved = async () => {
     assert.equal(await addresses(), '');
     assert.equal(await reaches(wanPort), true, 'traffic must pass without a block');
-    assert.equal(await openConnectionWorks(), true);
+    assert.equal(await (await openConnection())(), true, 'an open connection must keep working without a block');
+    finishOpenRequest = await openConnection();
   };
   await waitFor('OPNsense web server', 60, () => reaches(lanPort));
   await assertRemoved();
@@ -187,15 +204,36 @@ await runCheck(`OPNsense ${VERSION}`, async () => {
   );
   await api('POST', '/api/v1/integrations/gw/sync');
 
-  // The block rule starts disabled. OpenShield must refuse to report a block that does nothing.
-  const refused = await api<{ execution: ActionExecution }>('POST', '/api/v1/router-access/try/block', { ttlSeconds: 60 }).then(
-    ({ execution }) => execution.status,
-    (err: Error) => err.message,
-  );
-  assert.notEqual(refused, 'verified');
-  assert.equal(await addresses(), '');
-  log(`Block refused without a rule: ${refused}`);
-  await onRouter(`sed -i '' 's#<enabled>0</enabled>#<enabled>1</enabled>#' /conf/config.xml; configctl filter reload`, 60);
+  const firewall = async <T>(route: string, body: unknown): Promise<T> => {
+    const res = await fetch(`http://127.0.0.1:${lanPort}/api/firewall/filter/${route}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Basic ${btoa(`${key}:${secret}`)}` },
+      body: JSON.stringify(body),
+    });
+    assert(res.ok, `${route}: HTTP ${res.status}`);
+    return (await res.json()) as T;
+  };
+  const changeBlockRule = async (rule: Record<string, string>) => {
+    const { rows } = await firewall<{ rows: Array<{ uuid: string; source_net: string }> }>('search_rule', { searchPhrase: ALIAS });
+    const { uuid } = rows.find((row) => row.source_net === ALIAS)!;
+    assert.deepEqual(await firewall(`set_rule/${uuid}`, { rule }), { result: 'saved' });
+    await firewall('apply', {});
+  };
+  // OpenShield must refuse to report a block that does nothing.
+  const assertRefused = async (why: string) => {
+    const reply = await api<{ execution: ActionExecution }>('POST', '/api/v1/router-access/try/block', { ttlSeconds: 60 }).then(
+      ({ execution }) => `${execution.status}: ${execution.verificationDetail}`,
+      (err: Error) => err.message,
+    );
+    assert.match(reply, /não tem uma regra ativa/);
+    assert.equal(await addresses(), '');
+    log(`Block refused ${why}`);
+  };
+  await assertRefused('while the rule is disabled');
+  await changeBlockRule({ enabled: '1', quick: '0' });
+  await assertRefused('while the rule is not quick');
+  await changeBlockRule({ quick: '1' });
+  await assertRemoved();
 
   await checkBlocks({
     assertBlocked,

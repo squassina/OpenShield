@@ -428,6 +428,26 @@ function buildOpnsenseAuthHeader(credentials: { username?: string; secret?: stri
   };
 }
 
+/**
+ * True for an active rule that blocks everything from the alias. Before 26.7, OPNsense returns the rules of
+ * its older screen with display names: `Block`, `IPv4`, and an empty text for both IP versions.
+ */
+function blocksOpnsenseAlias(rule: Record<string, unknown>, family: 'ip' | 'ip6'): boolean {
+  const ipVersion = { '': 'inet46', ipv4: 'inet', ipv6: 'inet6' }[String(rule.ipprotocol).toLowerCase()] ?? rule.ipprotocol;
+  return (
+    rule.enabled === '1' &&
+    ['block', 'reject'].includes(String(rule.action).toLowerCase()) &&
+    // Without "quick", a later rule can allow the traffic. Older rules omit the field: only floating ones are then not quick.
+    (rule.quick === undefined ? !rule.floating : rule.quick === '1') &&
+    rule.direction !== 'out' &&
+    (ipVersion === 'inet46' || ipVersion === (family === 'ip6' ? 'inet6' : 'inet')) &&
+    ['', 'any'].includes(String(rule.protocol ?? '').toLowerCase()) &&
+    String(rule.source_net).split(',').includes(OPNSENSE_ALIAS_NAME) &&
+    (!rule.source_not || rule.source_not === '0') &&
+    rule.destination_net === 'any'
+  );
+}
+
 /** An address in the alias blocks nothing by itself, so a block needs a rule of the administrator that uses the alias. */
 async function assertOpnsenseBlockRule(
   adapter: IntegrationAdapter,
@@ -436,32 +456,23 @@ async function assertOpnsenseBlockRule(
   family: 'ip' | 'ip6',
 ): Promise<void> {
   const res = await boundedFetchJson<{ rows?: Array<Record<string, unknown>> }>(
-    `${baseUrl}/api/firewall/filter/search_rule`,
+    // Before 26.7, OPNsense leaves out the rules of its older screen without `show_all`.
+    `${baseUrl}/api/firewall/filter/search_rule?show_all=1`,
     { method: 'POST', headers, body: JSON.stringify({ searchPhrase: OPNSENSE_ALIAS_NAME }), timeoutMs: 5000 },
   );
   if (!res.ok || !Array.isArray(res.data?.rows)) {
     throw new Error(`OPNsense (${adapter.name}): não foi possível ler as regras de firewall (HTTP ${res.status}).`);
   }
-  const blocksAlias = res.data.rows.some(
-    (rule) =>
-      rule.enabled === '1' &&
-      (rule.action === 'block' || rule.action === 'reject') &&
-      rule.direction !== 'out' &&
-      (rule.ipprotocol === 'inet46' || rule.ipprotocol === (family === 'ip6' ? 'inet6' : 'inet')) &&
-      (rule.protocol ?? 'any') === 'any' &&
-      String(rule.source_net).split(',').includes(OPNSENSE_ALIAS_NAME) &&
-      rule.source_not !== '1' &&
-      rule.destination_net === 'any',
-  );
-  if (!blocksAlias) {
+  if (!res.data.rows.some((rule) => blocksOpnsenseAlias(rule, family))) {
     throw new Error(
-      `OPNsense (${adapter.name}) não tem uma regra ativa que bloqueie ${family === 'ip6' ? 'IPv6' : 'IPv4'} com origem ${OPNSENSE_ALIAS_NAME}, qualquer protocolo e qualquer destino. Crie a regra descrita no manual.`,
+      `OPNsense (${adapter.name}) não tem uma regra ativa que bloqueie ${family === 'ip6' ? 'IPv6' : 'IPv4'} com origem ${OPNSENSE_ALIAS_NAME}, qualquer protocolo, qualquer destino e a opção "Quick" ligada. Crie a regra descrita no manual.`,
     );
   }
 }
 
 /** Ends open connections, which pf would otherwise keep. Returns a warning if that was not possible. */
 async function killOpnsenseStates(baseUrl: string, headers: Record<string, string>, ip: string): Promise<string | undefined> {
+  let reason: string;
   try {
     const res = await boundedFetchJson<{ result?: string }>(`${baseUrl}/api/diagnostics/firewall/kill_states`, {
       method: 'POST',
@@ -470,11 +481,13 @@ async function killOpnsenseStates(baseUrl: string, headers: Record<string, strin
       timeoutMs: 5000,
     });
     if (res.ok && res.data?.result === 'ok') return undefined;
-    throw new Error(`HTTP ${res.status}`);
+    reason = res.ok ? `resposta "${res.data?.result ?? 'vazia'}"` : `HTTP ${res.status}`;
+    if (res.status === 401 || res.status === 403) reason += ', verifique a permissão "Diagnostics: Show States"';
   } catch (err) {
-    // The rule already blocks new connections, so the block itself is kept.
-    return `Conexões já abertas podem continuar, porque não foi possível encerrá-las (${err instanceof Error ? err.message : 'erro desconhecido'}). Verifique a permissão "Diagnostics: Show States".`;
+    reason = err instanceof Error ? err.message : 'erro desconhecido';
   }
+  // The rule already blocks new connections, so the block itself is kept.
+  return `Conexões já abertas podem continuar, porque não foi possível encerrá-las (${reason}).`;
 }
 
 async function applyOpnsenseRule(
@@ -503,12 +516,17 @@ async function applyOpnsenseRule(
     );
   }
 
-  await boundedFetchJson(`${baseUrl}/api/firewall/filter/apply`, {
+  const applyRes = await boundedFetchJson<{ status?: string }>(`${baseUrl}/api/firewall/filter/apply`, {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
     timeoutMs: 5000,
   });
+  // OPNsense adds line breaks: "OK\n\n".
+  const applyStatus = String(applyRes.data?.status ?? 'sem resposta').trim();
+  if (!applyRes.ok || applyStatus !== 'OK') {
+    throw new Error(`OPNsense (${adapter.name}) não recarregou o filtro (HTTP ${applyRes.status}: ${applyStatus}).`);
+  }
 
   if (!(await listOpnsenseAliasIps(adapter, credentials)).has(ip)) {
     throw new Error(`${ip} não aparece no alias ${OPNSENSE_ALIAS_NAME} de ${adapter.name}.`);
@@ -653,15 +671,22 @@ async function applyMikrotikRule(
 ): Promise<FirewallEnforcementResult> {
   if (!target.targetIp) throw new Error('Bloqueio sem IP alvo.');
   const { ip, family } = assertValidIp(target.targetIp);
-  const existing = await mikrotikRaw<MikrotikRule[]>(adapter, credentials, family, 'GET', '?.proplist=.id,dynamic');
-  // The first matching rule wins, so the block goes before the rules of the owner.
-  const first = Array.isArray(existing) ? existing.find((rule) => rule.dynamic !== 'true') : undefined;
-  await mikrotikRaw(adapter, credentials, family, 'PUT', '', {
-    chain: 'prerouting',
-    'src-address': ip,
-    action: 'drop',
-    comment: `openshield_${target.executionId}`,
-    ...(first ? { 'place-before': first['.id'] } : {}),
+  const addRule = async () => {
+    const existing = await mikrotikRaw<MikrotikRule[]>(adapter, credentials, family, 'GET', '?.proplist=.id,dynamic');
+    // The first matching rule wins, so the block goes before the rules of the owner.
+    const first = Array.isArray(existing) ? existing.find((rule) => rule.dynamic !== 'true') : undefined;
+    await mikrotikRaw(adapter, credentials, family, 'PUT', '', {
+      chain: 'prerouting',
+      'src-address': ip,
+      action: 'drop',
+      comment: `openshield_${target.executionId}`,
+      ...(first ? { 'place-before': first['.id'] } : {}),
+    });
+  };
+  await addRule().catch((err: unknown) => {
+    // The first rule was deleted after it was listed, for example with another block. RouterOS added nothing.
+    if (err instanceof Error && err.message.includes('place-before')) return addRule();
+    throw err;
   });
 
   const rule = (await listMikrotikRules(adapter, target.executionId, ip, credentials)).find(isMikrotikRuleActive);
@@ -814,12 +839,17 @@ export async function reconcileGatewayFirewallRulesLive(
       const stdout = await listOpenWrtRulesetStdout(adapter, creds);
       isPresent = (exec) => parseOpenWrtHandlesFromStdout(stdout, exec.id).found;
     } else if (adapter.kind === 'mikrotik-rest') {
-      const present = new Set<string>();
+      const missing = new Set<string>();
       for (const exec of candidates) {
-        const rules = await listMikrotikRules(adapter, exec.id, exec.targetIp, creds);
-        if (rules.some(isMikrotikRuleActive)) present.add(exec.id);
+        try {
+          const rules = await listMikrotikRules(adapter, exec.id, exec.targetIp, creds);
+          if (!rules.some(isMikrotikRuleActive)) missing.add(exec.id);
+        } catch (err) {
+          // IPv6 can be off on the router, which must not stop the IPv4 blocks.
+          summary.errors.push(`${exec.id} (${adapter.name}): ${err instanceof Error ? err.message : 'erro ao consultar a regra'}`);
+        }
       }
-      isPresent = (exec) => present.has(exec.id);
+      isPresent = (exec) => !missing.has(exec.id);
     } else {
       const aliasIps = await listOpnsenseAliasIps(adapter, creds);
       isPresent = (exec) => aliasIps.has(canonicalIp(exec.targetIp ?? ''));
@@ -859,8 +889,13 @@ export async function reconcileGatewayFirewallRulesLive(
       );
       exec.reconciledAt = new Date().toISOString();
       exec.ruleRef = reapplied.ruleRef ?? exec.ruleRef;
-      exec.verificationDetail = `${exec.verificationDetail} · Reconciliado em ${adapter.name} (${reapplied.ruleRef ?? 'ok'}).`;
-      updateResult(exec, { status: 'reconciled', ruleRef: reapplied.ruleRef, detail: reapplied.detail });
+      exec.verificationDetail = `${exec.verificationDetail} · Reconciliado em ${adapter.name} (${reapplied.ruleRef ?? 'ok'}).${reapplied.warning ? ` Atenção: ${reapplied.warning}` : ''}`;
+      updateResult(exec, {
+        status: 'reconciled',
+        ruleRef: reapplied.ruleRef,
+        detail: reapplied.detail,
+        warning: reapplied.warning,
+      });
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'falha ao reaplicar';
       summary.errors.push(`${exec.id} (${adapter.name}): ${detail}`);

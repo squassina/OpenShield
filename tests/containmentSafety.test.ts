@@ -260,6 +260,19 @@ it('syncs a MikroTik router, and restores a block that it lost', async () => {
   expect(auditTypes(store)).toContain('firewall.reconciled');
 });
 
+it.each([
+  ['openwrt-rpcd', 'http://openwrt.test/ubus'],
+  ['opnsense-api', 'http://opnsense.test/api'],
+])('tells in the sync message that a %s block could not be restored', async (kind, url) => {
+  const gateway = network.add(kind === 'openwrt-rpcd' ? 'openwrt' : 'opnsense', url);
+  gateway.opnsenseRules = [];
+  gateway.override = (path, _method, body) =>
+    body?.params?.[3]?.command === 'nft' ? { json: { result: [6] } } : path === '/api' ? { json: {} } : undefined;
+  const store = startWith([service('gw-x', kind, url)], [block({ gatewayResults: [result('gw-x')] })]);
+  const { result: synced } = await store.syncIntegration('gw-x');
+  expect(synced.message).toContain('Aviso firewall: ');
+});
+
 describe('a firewall block on two gateways', () => {
   it('finishes only when both confirm, and does not contact the confirmed one again', async () => {
     const openwrt = addOpenWrt();

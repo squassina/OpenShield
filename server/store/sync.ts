@@ -6,7 +6,11 @@ import type {
   WorkspaceState,
 } from '../../src/types/openshield.ts';
 import { syncAdguardLive, syncPiholeLive, syncTechnitiumLive } from '../adapters/dnsAdapters.ts';
-import { mikrotikRestUrl, reconcileGatewayFirewallRulesLive } from '../adapters/firewallAdapter.ts';
+import {
+  mikrotikRestUrl,
+  reconcileGatewayFirewallRulesLive,
+  type FirewallReconciliationSummary,
+} from '../adapters/firewallAdapter.ts';
 import { boundedFetchJson } from '../adapters/httpClient.ts';
 import { syncOpenWrtReadOnly } from '../adapters/openwrtAdapter.ts';
 import {
@@ -17,6 +21,11 @@ import {
   syncWireGuardLive,
 } from '../adapters/secondaryAdapters.ts';
 import { EventStore } from './events.ts';
+
+/** What the sync message says about blocks that were missing on the gateway. */
+const reconciliationSuffix = ({ reappliedExecutionIds, errors }: FirewallReconciliationSummary) =>
+  (reappliedExecutionIds.length > 0 ? ` · ${reappliedExecutionIds.length} regra(s) de firewall reconciliada(s)` : '') +
+  (errors.length > 0 ? ` · Aviso firewall: ${errors.join(' · ')}` : '');
 
 /** Reads the connected services, on request or on a schedule. */
 export abstract class SyncStore extends EventStore {
@@ -238,11 +247,7 @@ export abstract class SyncStore extends EventStore {
         : routerHits > 0
           ? ` · ${routerHits} tentativa(s) de acesso ao roteador`
           : '';
-      const recSuffix =
-        rec.reappliedExecutionIds.length > 0
-          ? ` · ${rec.reappliedExecutionIds.length} regra(s) de firewall reconciliada(s)`
-          : '';
-      message = `OpenWrt/Node real sincronizado: ${owrt.boardInfo.model} (${discovered} dispositivo(s), ${ingested} evento(s)${logSuffix}${recSuffix}).`;
+      message = `OpenWrt/Node real sincronizado: ${owrt.boardInfo.model} (${discovered} dispositivo(s), ${ingested} evento(s)${logSuffix}${reconciliationSuffix(rec)}).`;
     } else if (adapter.kind === 'opnsense-api' || adapter.kind === 'mikrotik-rest') {
       const mikrotik = adapter.kind === 'mikrotik-rest';
       const product = mikrotik ? 'MikroTik' : 'OPNsense';
@@ -287,7 +292,7 @@ export abstract class SyncStore extends EventStore {
         eventType: 'gateway.health',
         severity: 'info',
         dataSource: 'live',
-        summary: `${product} (${adapter.name}) sincronizado via API REST${rec.reappliedExecutionIds.length > 0 ? ` · ${rec.reappliedExecutionIds.length} regra(s) reconciliada(s)` : ''}.`,
+        summary: `${product} (${adapter.name}) sincronizado via API REST${reconciliationSuffix(rec)}.`,
         payload:
           res.data && typeof res.data === 'object' && !Array.isArray(res.data)
             ? (res.data as Record<string, unknown>)

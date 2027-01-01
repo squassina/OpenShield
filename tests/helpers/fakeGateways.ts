@@ -39,7 +39,7 @@ export class FakeGateway {
   /** OPNsense rules, as `search_rule` of version 26.7 returns them. */
   opnsenseRules: Array<Record<string, unknown>> = [
     {
-      enabled: '1', action: 'block', direction: 'in', ipprotocol: 'inet46', protocol: 'any',
+      enabled: '1', action: 'block', quick: '1', direction: 'in', ipprotocol: 'inet46', protocol: 'any',
       source_net: 'openshield_blocked', source_not: '0', destination_net: 'any',
     },
   ];
@@ -167,7 +167,7 @@ export class FakeGateway {
       case '/api/firewall/alias_util/list/openshield_blocked':
         return { json: { total: this.alias.size, rows: [...this.alias].map((ip) => ({ ip })) } };
       case '/api/firewall/filter/apply':
-        return { json: { status: 'OK' } };
+        return { json: { status: 'OK\n\n' } };
       case '/api/firewall/filter/search_rule':
         return { json: { total: this.opnsenseRules.length, rows: this.opnsenseRules } };
       case '/api/diagnostics/firewall/kill_states':
@@ -190,7 +190,7 @@ export class FakeGateway {
     if (method === 'PUT') {
       const { 'place-before': before, ...rule } = body;
       const index = before ? rules.findIndex((other) => other['.id'] === before) : rules.length;
-      if (index < 0) return { status: 500, json: { detail: 'item referred by place-before does not exist' } };
+      if (index < 0) return { status: 500, json: { detail: "item referred by 'place-before' does not exist (11)" } };
       rules.splice(index, 0, { '.id': `*A${this.nextHandle++}`, dynamic: 'false', invalid: 'false', ...rule });
       return { status: 201, json: rules[index], write: true };
     }
