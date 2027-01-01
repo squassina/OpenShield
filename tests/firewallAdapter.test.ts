@@ -107,7 +107,7 @@ describe('firewallAdapter', () => {
                 {
                   code: 0,
                   stdout:
-                    'table inet openshield {\n  chain input {\n    ip saddr 203.0.113.99 counter packets 0 bytes 0 drop comment "openshield_exec-multi" # handle 7\n  }\n}\n',
+                    'table inet openshield {\n  chain input {\n    ip saddr 203.0.113.99 counter packets 0 bytes 0 drop comment "openshield_exec-multi" # handle 7\n  }\n  chain forward {\n    ip saddr 203.0.113.99 counter packets 0 bytes 0 drop comment "openshield_exec-multi" # handle 8\n  }\n}\n',
                 },
               ],
             }),
@@ -173,7 +173,7 @@ describe('firewallAdapter', () => {
         }
         if (arg.params?.[0] === '-a') {
           const stdout = ruleAdded
-            ? 'table inet openshield {\n  chain forward {\n    ip saddr 198.51.100.44 drop comment "openshield_exec-reboot" # handle 19\n  }\n}\n'
+            ? 'table inet openshield {\n  chain input {\n    ip saddr 198.51.100.44 drop comment "openshield_exec-reboot" # handle 18\n  }\n  chain forward {\n    ip saddr 198.51.100.44 drop comment "openshield_exec-reboot" # handle 19\n  }\n}\n'
             : '';
           return new Response(JSON.stringify({ result: [0, { code: 0, stdout }] }), { status: 200 });
         }
@@ -222,6 +222,53 @@ describe('firewallAdapter', () => {
     expect(activeExecution.reconciledAt).toBeTruthy();
     expect(activeExecution.ruleRef).toContain('#19');
     expect(activeExecution.gatewayResults?.[0].status).toBe('reconciled');
+  });
+});
+
+describe('OpenWrt block', () => {
+  let openwrt: FakeGateway;
+  beforeEach(() => {
+    const network = new FakeNetwork();
+    openwrt = network.add('openwrt', 'http://192.168.1.1');
+    vi.stubGlobal('fetch', network.fetch);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const apply = async () =>
+    (
+      await applyFirewallRuleLive(
+        [makeOpenWrtAdapter()],
+        { executionId: 'act-1', targetIp: '203.0.113.7', actionType: 'nftables_temp_drop', persistentUci: true },
+        () => ({ username: 'user', secret: 'secret' }),
+      )
+    )[0];
+  const replyTo = (command: string, first: string, result: unknown) => {
+    openwrt.override = (_path, _method, body) => {
+      const args = body.params[3];
+      return args?.command === command && args.params[0] === first ? { json: { result: [0, result] } } : undefined;
+    };
+  };
+
+  it('warns when the saved rule was not loaded', async () => {
+    expect(await apply()).toMatchObject({ status: 'applied', warning: undefined });
+    openwrt.fw4Sections.clear();
+    replyTo('/etc/init.d/firewall', 'reload', { code: 1, stderr: 'syntax error' });
+    expect(await apply()).toMatchObject({ status: 'applied', warning: expect.stringMatching(/não a carregou.*syntax error/) });
+  });
+
+  it.each([
+    ['nft', 'add'],
+    ['uci', 'set'],
+  ])('does not take a reply of %s %s without an exit code as success', async (command, first) => {
+    replyTo(command, first, {});
+    expect(await apply()).toMatchObject({ status: 'failed', detail: expect.stringContaining('código ausente') });
+  });
+
+  it('adds only the missing rule after a partial loss', async () => {
+    await apply();
+    openwrt.nftRules!.pop();
+    expect((await apply()).status).toBe('applied');
+    expect(openwrt.nftRules!.map((rule) => rule.chain)).toEqual(['input', 'forward']);
   });
 });
 

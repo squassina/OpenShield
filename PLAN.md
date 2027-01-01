@@ -14,7 +14,6 @@ Atualizado em 29 de dezembro de 2026. O histórico das entregas está nos commit
 ## Pendente
 
 - **Verificar em equipamento real.** Faltam OpenWrt, OPNsense e MikroTik físicos, e a prova de que as regras do OpenWrt e do OPNsense descartam tráfego encaminhado entre redes. Em máquina virtual, `npm run check:openwrt`, `check:opnsense` e `check:mikrotik` já passam. O roteiro está em `specs/001-harden-security-containment/quickstart.md`.
-- **Dividir `server/openshieldStore.ts`.** O arquivo tem mais de 5 mil linhas. A divisão por área (dispositivos, incidentes, bloqueios, notificações, backup) deve manter todos os testes passando a cada passo.
 - **Traduzir o manual e os dados de demonstração para inglês.** A interface já tem os dois idiomas.
 
 ## Débito técnico

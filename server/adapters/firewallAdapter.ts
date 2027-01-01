@@ -113,32 +113,14 @@ async function ensureOpenWrtTableAndChains(
   token: string,
 ): Promise<void> {
   // Creates isolated table `inet openshield` with priority -5 (never touches fw4 table)
-  await callUbus(ubusUrl, token, 'file', 'exec', {
-    command: 'nft',
-    params: ['add', 'table', 'inet', 'openshield'],
-  });
-  await callUbus(ubusUrl, token, 'file', 'exec', {
-    command: 'nft',
-    params: [
-      'add',
-      'chain',
-      'inet',
-      'openshield',
-      'input',
-      '{ type filter hook input priority -5; policy accept; }',
-    ],
-  });
-  await callUbus(ubusUrl, token, 'file', 'exec', {
-    command: 'nft',
-    params: [
-      'add',
-      'chain',
-      'inet',
-      'openshield',
-      'forward',
-      '{ type filter hook forward priority -5; policy accept; }',
-    ],
-  });
+  for (const params of [
+    ['add', 'table', 'inet', 'openshield'],
+    ['add', 'chain', 'inet', 'openshield', 'input', '{ type filter hook input priority -5; policy accept; }'],
+    ['add', 'chain', 'inet', 'openshield', 'forward', '{ type filter hook forward priority -5; policy accept; }'],
+  ]) {
+    const res = await runOpenWrtCommand(ubusUrl, token, 'nft', params);
+    if (res.code !== 0) throw commandError(`nft ${params.slice(0, 5).join(' ')}`, res);
+  }
 }
 
 async function applyOpenWrtUciPersistence(
@@ -147,7 +129,7 @@ async function applyOpenWrtUciPersistence(
   executionId: string,
   ip: string,
   family: 'ip' | 'ip6',
-): Promise<string> {
+): Promise<{ section: string; warning?: string }> {
   const section = `openshield_${executionId.replace(/[^a-zA-Z0-9_]/g, '_')}`;
   const cmds: Array<[string, string[]]> = [
     ['uci', ['set', `firewall.${section}=rule`]],
@@ -161,16 +143,26 @@ async function applyOpenWrtUciPersistence(
     ['uci', ['commit', 'firewall']],
   ];
   for (const [command, params] of cmds) {
-    const res = await callUbus(ubusUrl, token, 'file', 'exec', { command, params });
-    if (typeof res.code === 'number' && res.code !== 0) {
-      throw new Error(`UCI persistência falhou em ${params.join(' ')} (código ${res.code})`);
-    }
+    const res = await runOpenWrtCommand(ubusUrl, token, command, params);
+    if (res.code !== 0) throw commandError(`UCI persistência em ${params.join(' ')}`, res);
   }
-  await callUbus(ubusUrl, token, 'file', 'exec', {
-    command: '/etc/init.d/firewall',
-    params: ['reload'],
-  }).catch(() => undefined);
-  return section;
+  let reason = 'a regra não aparece no firewall em execução';
+  try {
+    const reload = await runOpenWrtCommand(ubusUrl, token, '/etc/init.d/firewall', ['reload']);
+    if (reload.code !== 0) reason = commandError('reload', reload).message;
+  } catch (err) {
+    reason = err instanceof Error ? err.message : 'erro desconhecido';
+  }
+  // A slow reload can exceed the time limit and still work, so the listing decides.
+  const loaded = await listNftTable(ubusUrl, token, 'fw4').catch((err: unknown) => {
+    reason = err instanceof Error ? err.message : 'erro desconhecido';
+    return '';
+  });
+  if (loaded.includes(section)) return { section };
+  return {
+    section,
+    warning: `O bloqueio está ativo e a regra UCI firewall.${section} foi salva, mas o firewall do roteador não a carregou (${reason}).`,
+  };
 }
 
 type ShellResult = { code: unknown; stdout: string; stderr: string };
@@ -249,12 +241,26 @@ async function listOpenWrtRulesetStdout(
   return listNftTable(ubusUrl, token, 'openshield', ['-a']);
 }
 
+interface OpenWrtRuleHandle {
+  chain: string;
+  handle: string;
+  drops: boolean;
+}
+
+const openWrtChains = (actionType: string) =>
+  actionType === 'nftables_temp_drop' ? ['input', 'forward'] : ['forward'];
+
+/** The chains that should drop the traffic of this block, but do not. */
+function missingOpenWrtChains(handles: OpenWrtRuleHandle[], actionType: string): string[] {
+  return openWrtChains(actionType).filter((chain) => !handles.some((rule) => rule.chain === chain && rule.drops));
+}
+
 function parseOpenWrtHandlesFromStdout(
   stdout: string,
   executionId: string,
-): { found: boolean; ruleRef?: string; handles: Array<{ chain: string; handle: string }> } {
+): { found: boolean; ruleRef?: string; handles: OpenWrtRuleHandle[] } {
   const tag = `openshield_${executionId}`;
-  const handles: Array<{ chain: string; handle: string }> = [];
+  const handles: OpenWrtRuleHandle[] = [];
 
   let currentChain = 'forward';
   for (const line of stdout.split(/\r?\n/)) {
@@ -266,7 +272,7 @@ function parseOpenWrtHandlesFromStdout(
     if (line.includes(tag)) {
       const handleMatch = line.match(/#\s*handle\s+(\d+)/);
       if (handleMatch?.[1]) {
-        handles.push({ chain: currentChain, handle: handleMatch[1] });
+        handles.push({ chain: currentChain, handle: handleMatch[1], drops: /\sdrop\s/.test(line) });
       }
     }
   }
@@ -287,7 +293,7 @@ async function verifyOpenWrtRule(
   adapter: IntegrationAdapter,
   executionId: string,
   credentials: { username?: string; secret?: string },
-): Promise<{ found: boolean; ruleRef?: string; handles: Array<{ chain: string; handle: string }> }> {
+): Promise<ReturnType<typeof parseOpenWrtHandlesFromStdout>> {
   const stdout = await listOpenWrtRulesetStdout(adapter, credentials);
   return parseOpenWrtHandlesFromStdout(stdout, executionId);
 }
@@ -315,43 +321,30 @@ async function applyOpenWrtRule(
     const token = await openwrtLogin(ubusUrl, username, password);
     await ensureOpenWrtTableAndChains(ubusUrl, token);
 
-    const chains =
-      target.actionType === 'nftables_temp_drop' ? ['input', 'forward'] : ['forward'];
-
-    for (const chain of chains) {
-      const execRes = await callUbus(ubusUrl, token, 'file', 'exec', {
-        command: 'nft',
-        params: [
-          'add',
-          'rule',
-          'inet',
-          'openshield',
-          chain,
-          family,
-          'saddr',
-          ip,
-          'counter',
-          'drop',
-          'comment',
-          `"${commentTag}"`,
-        ],
-      });
-      if (typeof execRes.code === 'number' && execRes.code !== 0) {
-        const stderr = typeof execRes.stderr === 'string' ? execRes.stderr.trim() : '';
-        throw new Error(`nft retornou código ${execRes.code}${stderr ? `: ${stderr}` : ''}`);
-      }
+    // After a partial loss, only the missing rules are added.
+    const current = parseOpenWrtHandlesFromStdout(
+      await listNftTable(ubusUrl, token, 'openshield', ['-a']),
+      target.executionId,
+    );
+    for (const chain of missingOpenWrtChains(current.handles, target.actionType)) {
+      const rule = [family, 'saddr', ip, 'counter', 'drop', 'comment', `"${commentTag}"`];
+      const res = await runOpenWrtCommand(ubusUrl, token, 'nft', ['add', 'rule', 'inet', 'openshield', chain, ...rule]);
+      if (res.code !== 0) throw commandError(`nft add rule em ${chain}`, res);
     }
 
     let uciSuffix = '';
+    let warning: string | undefined;
     if (target.persistentUci) {
-      const section = await applyOpenWrtUciPersistence(ubusUrl, token, target.executionId, ip, family);
-      uciSuffix = ` + UCI firewall.${section}`;
+      const uci = await applyOpenWrtUciPersistence(ubusUrl, token, target.executionId, ip, family);
+      uciSuffix = ` + UCI firewall.${uci.section}`;
+      warning = uci.warning;
     }
 
     const verify = await verifyOpenWrtRule(adapter, target.executionId, credentials);
-    if (!verify.found) {
+    const missing = missingOpenWrtChains(verify.handles, target.actionType);
+    if (missing.length > 0) {
       throw new Error(
-        `Regra ${commentTag} não apareceu na listagem nftables de verificação (${adapter.name}).`,
+        `Regra ${commentTag} não apareceu na listagem nftables de verificação (${adapter.name}: ${missing.join(', ')}).`,
       );
     }
 
@@ -361,6 +354,7 @@ async function applyOpenWrtRule(
       gatewayId: adapter.id,
       ruleRef,
       detail: `Bloqueio real aplicado em ${adapter.name} (${ruleRef}${uciSuffix}) e verificado via nft -a list.`,
+      warning,
     };
   } catch (err) {
     throw new Error(formatOpenWrtFirewallDiagnostic(err));
@@ -451,12 +445,12 @@ function blocksOpnsenseAlias(rule: Record<string, unknown>, family: 'ip' | 'ip6'
 }
 
 /** An address in the alias blocks nothing by itself, so a block needs a rule of the administrator that uses the alias. */
-async function assertOpnsenseBlockRule(
+async function hasOpnsenseBlockRule(
   adapter: IntegrationAdapter,
   baseUrl: string,
   headers: Record<string, string>,
   family: 'ip' | 'ip6',
-): Promise<void> {
+): Promise<boolean> {
   const res = await boundedFetchJson<{ rows?: Array<Record<string, unknown>> }>(
     // Before 26.7, OPNsense leaves out the rules of its older screen without `show_all`.
     `${baseUrl}/api/firewall/filter/search_rule?show_all=1`,
@@ -465,11 +459,20 @@ async function assertOpnsenseBlockRule(
   if (!res.ok || !Array.isArray(res.data?.rows)) {
     throw new Error(`OPNsense (${adapter.name}): não foi possível ler as regras de firewall (HTTP ${res.status}).`);
   }
-  if (!res.data.rows.some((rule) => blocksOpnsenseAlias(rule, family))) {
-    throw new Error(
-      `OPNsense (${adapter.name}) não tem uma regra ativa que bloqueie ${family === 'ip6' ? 'IPv6' : 'IPv4'} com origem ${OPNSENSE_ALIAS_NAME}, qualquer protocolo, qualquer destino, a opção "Quick" ligada e sem agenda ou outro filtro. Crie a regra descrita no manual.`,
-    );
-  }
+  return res.data.rows.some((rule) => blocksOpnsenseAlias(rule, family));
+}
+
+/** Loads the saved rules and aliases into the firewall. Returns the reason if OPNsense did not. */
+async function reloadOpnsenseFilter(baseUrl: string, headers: Record<string, string>): Promise<string | undefined> {
+  const res = await boundedFetchJson<{ status?: string }>(`${baseUrl}/api/firewall/filter/apply`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+    timeoutMs: 5000,
+  });
+  // OPNsense adds line breaks: "OK\n\n".
+  const status = String(res.data?.status ?? 'sem resposta').trim();
+  return res.ok && status === 'OK' ? undefined : `não recarregou o filtro (HTTP ${res.status}: ${status})`;
 }
 
 /** Ends open connections, which pf would otherwise keep. Returns a warning if that was not possible. */
@@ -526,7 +529,11 @@ async function applyOpnsenseRule(
   const { ip, family } = assertValidIp(target.targetIp);
   const baseUrl = adapter.liveEndpointUrl.replace(/\/api.*$/, '').replace(/\/+$/, '');
   const headers = buildOpnsenseAuthHeader(credentials);
-  await assertOpnsenseBlockRule(adapter, baseUrl, headers, family);
+  if (!(await hasOpnsenseBlockRule(adapter, baseUrl, headers, family))) {
+    throw new Error(
+      `OPNsense (${adapter.name}) não tem uma regra ativa que bloqueie ${family === 'ip6' ? 'IPv6' : 'IPv4'} com origem ${OPNSENSE_ALIAS_NAME}, qualquer protocolo, qualquer destino, a opção "Quick" ligada e sem agenda ou outro filtro. Crie a regra descrita no manual.`,
+    );
+  }
 
   const addRes = await boundedFetchJson<{ status?: string }>(
     `${baseUrl}/api/firewall/alias_util/add/${OPNSENSE_ALIAS_NAME}`,
@@ -543,17 +550,8 @@ async function applyOpnsenseRule(
     );
   }
 
-  const applyRes = await boundedFetchJson<{ status?: string }>(`${baseUrl}/api/firewall/filter/apply`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({}),
-    timeoutMs: 5000,
-  });
-  // OPNsense adds line breaks: "OK\n\n".
-  const applyStatus = String(applyRes.data?.status ?? 'sem resposta').trim();
-  if (!applyRes.ok || applyStatus !== 'OK') {
-    throw new Error(`OPNsense (${adapter.name}) não recarregou o filtro (HTTP ${applyRes.status}: ${applyStatus}).`);
-  }
+  const notReloaded = await reloadOpnsenseFilter(baseUrl, headers);
+  if (notReloaded) throw new Error(`OPNsense (${adapter.name}) ${notReloaded}.`);
 
   if (!(await listOpnsenseAliasIps(adapter, credentials)).has(ip)) {
     throw new Error(`${ip} não aparece no alias ${OPNSENSE_ALIAS_NAME} de ${adapter.name}.`);
@@ -616,12 +614,8 @@ async function rollbackOpnsenseRule(
     );
   }
 
-  await boundedFetchJson(`${baseUrl}/api/firewall/filter/apply`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({}),
-    timeoutMs: 5000,
-  });
+  // The address leaves the alias at once, so the listing decides if it is removed.
+  const notReloaded = await reloadOpnsenseFilter(baseUrl, headers);
 
   if ((await listOpnsenseAliasIps(adapter, credentials)).has(canonicalIp(ip))) {
     throw new Error(`${ip} ainda aparece no alias ${OPNSENSE_ALIAS_NAME} de ${adapter.name}.`);
@@ -631,7 +625,7 @@ async function rollbackOpnsenseRule(
     enforcementMode: 'live',
     gatewayId: adapter.id,
     ruleRef: `opnsense:alias/${OPNSENSE_ALIAS_NAME}:${ip}`,
-    detail: `Remoção confirmada em ${adapter.name}: ${ip} não está mais em ${OPNSENSE_ALIAS_NAME}.`,
+    detail: `Remoção confirmada em ${adapter.name}: ${ip} não está mais em ${OPNSENSE_ALIAS_NAME}.${notReloaded ? ` Aviso: o OPNsense ${notReloaded}.` : ''}`,
   };
 }
 
@@ -641,9 +635,18 @@ interface MikrotikRule {
   disabled?: string;
   invalid?: string;
   dynamic?: string;
+  chain?: string;
+  action?: string;
+  'src-address'?: string;
 }
 
-const isMikrotikRuleActive = (rule: MikrotikRule) => rule.disabled !== 'true' && rule.invalid !== 'true';
+/** True if the rule still drops everything from this address. RouterOS adds `/128` to an IPv6 address. */
+const dropsMikrotikTraffic = (rule: MikrotikRule, targetIp: string) =>
+  rule.disabled !== 'true' &&
+  rule.invalid !== 'true' &&
+  rule.chain === 'prerouting' &&
+  rule.action === 'drop' &&
+  canonicalIp((rule['src-address'] ?? '').replace(/\/(32|128)$/, '')) === canonicalIp(targetIp);
 
 /** Address of the RouterOS v7 REST API. The saved address can be only the router, or any path on it. */
 const mikrotikRestUrl = (endpoint: string) => `${new URL(endpoint.trim()).origin}/rest`;
@@ -729,7 +732,9 @@ async function applyMikrotikRule(
     throw err;
   });
 
-  const rule = (await listMikrotikRules(adapter, target.executionId, ip, credentials)).find(isMikrotikRuleActive);
+  const rule = (await listMikrotikRules(adapter, target.executionId, ip, credentials)).find((candidate) =>
+    dropsMikrotikTraffic(candidate, ip),
+  );
   if (!rule) throw new Error(`A regra openshield_${target.executionId} não está ativa em ${adapter.name}.`);
   return {
     enforcementMode: 'live',
@@ -877,13 +882,14 @@ export async function reconcileGatewayFirewallRulesLive(
   try {
     if (adapter.kind === 'openwrt-rpcd') {
       const stdout = await listOpenWrtRulesetStdout(adapter, creds);
-      isPresent = (exec) => parseOpenWrtHandlesFromStdout(stdout, exec.id).found;
+      isPresent = (exec) =>
+        missingOpenWrtChains(parseOpenWrtHandlesFromStdout(stdout, exec.id).handles, exec.actionType).length === 0;
     } else if (adapter.kind === 'mikrotik-rest') {
       const missing = new Set<string>();
       for (const exec of candidates) {
         try {
           const rules = await listMikrotikRules(adapter, exec.id, exec.targetIp, creds);
-          if (!rules.some(isMikrotikRuleActive)) missing.add(exec.id);
+          if (!rules.some((rule) => dropsMikrotikTraffic(rule, exec.targetIp ?? ''))) missing.add(exec.id);
         } catch (err) {
           // IPv6 can be off on the router, which must not stop the IPv4 blocks.
           summary.errors.push(`${exec.id} (${adapter.name}): ${err instanceof Error ? err.message : 'erro ao consultar a regra'}`);
@@ -892,7 +898,14 @@ export async function reconcileGatewayFirewallRulesLive(
       isPresent = (exec) => !missing.has(exec.id);
     } else {
       const aliasIps = await listOpnsenseAliasIps(adapter, creds);
-      isPresent = (exec) => aliasIps.has(canonicalIp(exec.targetIp ?? ''));
+      const baseUrl = adapter.liveEndpointUrl.replace(/\/api.*$/, '').replace(/\/+$/, '');
+      const familyOf = (exec: ActionExecution) => assertValidIp(exec.targetIp ?? '').family;
+      const blocked = new Set<string>();
+      for (const family of new Set(candidates.map(familyOf))) {
+        if (await hasOpnsenseBlockRule(adapter, baseUrl, buildOpnsenseAuthHeader(creds), family)) blocked.add(family);
+      }
+      // Without the rule, the new attempt below fails and tells the user what is missing.
+      isPresent = (exec) => aliasIps.has(canonicalIp(exec.targetIp ?? '')) && blocked.has(familyOf(exec));
     }
   } catch (err) {
     summary.errors.push(

@@ -1,4 +1,7 @@
-export const en = {
+import type { ptBR } from './pt-BR';
+
+/** Same keys as the Portuguese text, so a missing or extra key fails the type check. */
+export const en: typeof ptBR = {
   meta: {
     title: 'OpenShield — Network Security & Privacy Intelligence',
   },
@@ -1400,4 +1403,4 @@ export const en = {
     logoutButton: 'Sign Out',
     configureAuthCta: 'Configure Real Auth',
   },
-} as const;
+};

@@ -1400,6 +1400,6 @@ export const ptBR = {
     logoutButton: 'Sair',
     configureAuthCta: 'Configurar Auth Real',
   },
-} as const;
+};
 
 export type TranslationSchema = typeof ptBR;

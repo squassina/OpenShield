@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenShieldStore } from '../server/openshieldStore.ts';
 import { SqlitePersistence } from '../server/persistence.ts';
+import { SERVICE_CATALOG } from '../src/components/serviceCatalog.tsx';
 import type { ActionExecution, IntegrationAdapter, NotificationDestination } from '../src/types/openshield.ts';
 
 const { smtp } = vi.hoisted(() => ({ smtp: [] as Array<{ host: string; auth?: { user: string; pass: string } }> }));
@@ -260,4 +261,22 @@ describe('a saved alert credential', () => {
     });
     expect(received('http://other.test', NEW_SECRET)).toBe(true);
   });
+});
+
+describe('the connection test', () => {
+  for (const { kind } of SERVICE_CATALOG) {
+    it(`sends a request that the sync of ${kind} also sends`, async () => {
+      const origin = 'http://svc.test';
+      const store = startWith([service(kind, origin)]);
+      persistence.setServiceCredential('svc', 'user', 'secret-1');
+      await sync(store);
+      const synced = requests.map((request) => request.text);
+      requests = [];
+      await store.testAndSwitchIntegrationMode('svc', 'live', origin);
+      expect(
+        requests.some((request) => synced.includes(request.text)),
+        `The test of ${kind} proves nothing about its sync. Add it to readLiveService.`,
+      ).toBe(true);
+    });
+  }
 });

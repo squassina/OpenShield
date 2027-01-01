@@ -90,9 +90,10 @@ export class FakeGateway {
   }
 
   private openwrt(_method: string, _url: URL, body: any): Reply {
-    const [, object, action, args] = body.params;
+    const [session, object, action, args] = body.params;
     const ok = (data: unknown, write = false): Reply => ({ json: { result: [0, data] }, write });
     if (object === 'session' && action === 'login') return ok({ ubus_rpc_session: 'fake-session' });
+    if (session !== 'fake-session') return { json: { result: [6] } };
     if (object === 'system' || object === 'network.interface') return ok({});
     if (object !== 'file' || action !== 'exec') return { json: { result: [3] } };
 
@@ -158,7 +159,8 @@ export class FakeGateway {
     throw new Error(`Fake OpenWrt does not support: ${args.command} ${text}`);
   }
 
-  private opnsense(_method: string, url: URL, body: any): Reply {
+  private opnsense(_method: string, url: URL, body: any, headers: Headers): Reply {
+    if (!headers.has('authorization')) return { status: 401, json: { status: 401, message: 'Authentication Failed' } };
     const [, stateId] = url.pathname.match(/^\/api\/diagnostics\/firewall\/del_state\/(.+)$/) ?? [];
     if (stateId) {
       this.opnsenseStates = this.opnsenseStates.filter((state) => state.id !== stateId);
@@ -251,7 +253,8 @@ export class FakeGateway {
     return { status: 201, json: { processed: { success: [{ item: body.domain }], errors: [] } }, write: true };
   }
 
-  private adguard(_method: string, url: URL, body: any): Reply {
+  private adguard(_method: string, url: URL, body: any, headers: Headers): Reply {
+    if (!headers.has('authorization')) return { status: 401 };
     if (url.pathname === '/control/status') return { json: { running: true, version: 'v0' } };
     if (url.pathname === '/control/querylog') return { json: { data: this.adguardQueries } };
     if (url.pathname === '/control/filtering/status') return { json: { enabled: true, user_rules: this.adguardRules } };
@@ -265,6 +268,7 @@ export class FakeGateway {
   private technitium(_method: string, url: URL): Reply {
     const match = url.pathname.match(/^\/api\/(blocked|allowed)\/(list|add|delete)$/);
     if (!match) return { status: 404 };
+    if (!url.searchParams.get('token')) return { json: { status: 'invalid-token', errorMessage: 'Invalid token or session expired.' } };
     const zones = match[1] === 'blocked' ? this.technitiumBlocked : this.technitiumAllowed;
     const domain = url.searchParams.get('domain') ?? '';
     if (match[2] === 'list') {

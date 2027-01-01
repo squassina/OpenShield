@@ -347,11 +347,23 @@ it.each([
     { question: { name: 'site.test' }, client: '192.0.2.5', reason, time: '2026-01-01T00:00:00Z' },
   ];
   vi.stubGlobal('fetch', network.fetch);
-  const result = await syncAdguardLive('http://adguard.test', 'dns').finally(() => vi.unstubAllGlobals());
+  const credentials = { username: 'user', secret: 'secret' };
+  const result = await syncAdguardLive('http://adguard.test', 'dns', credentials).finally(() => vi.unstubAllGlobals());
   expect(result.insights).toMatchObject([
     blocked
       ? { blockedCount: 1, listStatus: 'blocked', classification: 'tracker' }
       : { blockedCount: 0, listStatus: 'monitored', classification: 'benign' },
   ]);
   expect(result.clientStats).toMatchObject([{ ip: '192.0.2.5', queries: 1, blocked: blocked ? 1 : 0 }]);
+});
+
+it('says that the AdGuard query log could not be read', async () => {
+  const network = new FakeNetwork();
+  const adguard = network.add('adguard', 'http://adguard.test');
+  adguard.override = (path) => (path === '/control/querylog' ? { status: 500, json: {} } : undefined);
+  vi.stubGlobal('fetch', network.fetch);
+  const credentials = { username: 'user', secret: 'secret' };
+  const result = await syncAdguardLive('http://adguard.test', 'dns', credentials).finally(() => vi.unstubAllGlobals());
+  expect(result.summaryNote).toContain('registro de consultas não lido: HTTP 500');
+  expect(result.events[0].summary).toContain('HTTP 500');
 });

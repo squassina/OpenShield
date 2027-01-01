@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type {
   DnsInsight,
+  IntegrationAdapter,
   OpenShieldEventV1,
   SyncAdapterResult,
   WorkspaceState,
@@ -14,18 +15,48 @@ import {
 import { boundedFetchJson } from '../adapters/httpClient.ts';
 import { syncOpenWrtReadOnly } from '../adapters/openwrtAdapter.ts';
 import {
+  buildAuthHeaders,
   syncCrowdSecLive,
   syncSuricataLive,
   syncUptimeKumaLive,
   syncWazuhLive,
   syncWireGuardLive,
 } from '../adapters/secondaryAdapters.ts';
+import type { Credential } from '../credentials.ts';
 import { EventStore } from './events.ts';
 
 /** What the sync message says about blocks that were missing on the gateway. */
 const reconciliationSuffix = ({ reappliedExecutionIds, errors }: FirewallReconciliationSummary) =>
   (reappliedExecutionIds.length > 0 ? ` · ${reappliedExecutionIds.length} regra(s) de firewall reconciliada(s)` : '') +
   (errors.length > 0 ? ` · Aviso firewall: ${errors.join(' · ')}` : '');
+
+/**
+ * Tests a connection: reads the service as its sync does, and throws if that fails. The data is not saved.
+ * shortcut: the CrowdSec stream sends each decision once, so a test can take new ones from the next sync. Save them if that matters.
+ */
+export async function readLiveService(
+  { id, name, kind, timeoutMs }: IntegrationAdapter,
+  url: string,
+  credential: Credential,
+): Promise<void> {
+  if (kind === 'openwrt-rpcd') await syncOpenWrtReadOnly(url, id, credential);
+  else if (kind === 'pihole-v6') await syncPiholeLive(url, id, name, credential);
+  else if (kind === 'adguard-home') await syncAdguardLive(url, id, credential);
+  else if (kind === 'technitium-dns') await syncTechnitiumLive(url, id, name, credential);
+  else if (kind === 'crowdsec-lapi') await syncCrowdSecLive(url, id, name, credential);
+  else if (kind === 'wireguard-vpn') await syncWireGuardLive(url, id, name, credential);
+  else if (kind === 'uptime-kuma') await syncUptimeKumaLive(url, id, name, credential);
+  else if (kind === 'suricata-eve') await syncSuricataLive(url, id, name, credential);
+  else if (kind === 'wazuh-api') await syncWazuhLive(url, id, name, credential);
+  else {
+    const request =
+      kind === 'opnsense-api' || kind === 'mikrotik-rest'
+        ? gatewayStatusRequest(kind, url, credential)
+        : { url, headers: buildAuthHeaders(credential) };
+    const res = await boundedFetchJson(request.url, { headers: request.headers, timeoutMs: timeoutMs || 5000 });
+    if (!res.ok) throw new Error(`${name} respondeu HTTP ${res.status}; verifique rota/credenciais em Configurações.`);
+  }
+}
 
 /** Reads the connected services, on request or on a schedule. */
 export abstract class SyncStore extends EventStore {
@@ -54,7 +85,7 @@ export abstract class SyncStore extends EventStore {
         lastRunSummary: `${okCount} OK · ${errCount} fail`,
       };
       this.notify();
-    } catch {
+    } catch (err) {
       const nowIso = new Date().toISOString();
       this.state.context.periodicSync = {
         ...this.state.context.periodicSync,
@@ -65,7 +96,7 @@ export abstract class SyncStore extends EventStore {
           ? new Date(Date.now() + intervalSec * 1000).toISOString()
           : undefined,
         lastRunStatus: 'failed',
-        lastRunSummary: '0 OK · 1 fail',
+        lastRunSummary: `0 OK · 1 fail · ${err instanceof Error ? err.message : 'erro desconhecido'}`,
       };
       this.notify();
     } finally {
@@ -378,14 +409,8 @@ export abstract class SyncStore extends EventStore {
       }
       message = waz.summaryNote;
     } else {
-      const headers: Record<string, string> = {};
-      if (cred?.username && cred?.secret) {
-        headers.Authorization = `Basic ${Buffer.from(`${cred.username}:${cred.secret}`).toString('base64')}`;
-      } else if (cred?.secret) {
-        headers.Authorization = `Bearer ${cred.secret}`;
-      }
       const res = await boundedFetchJson<unknown>(adapter.liveEndpointUrl, {
-        headers,
+        headers: buildAuthHeaders(cred),
         timeoutMs: adapter.timeoutMs || 5000,
       });
       if (!res.ok) {
