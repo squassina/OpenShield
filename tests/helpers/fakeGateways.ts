@@ -43,7 +43,9 @@ export class FakeGateway {
       source_net: 'openshield_blocked', source_not: '0', destination_net: 'any',
     },
   ];
-  /** Addresses whose open connections OPNsense ended. */
+  /** Open IPv6 connections on OPNsense. */
+  opnsenseStates: Array<{ id: string; ip: string }> = [];
+  /** Filters for which OPNsense ended open connections. Like the real one, it removes the colons. */
   killedStates: string[] = [];
   /** MikroTik raw rules in order, by IP version. The first IPv4 rule is the one that RouterOS adds for FastTrack. */
   mikrotikRules: Record<'ip' | 'ipv6', Array<Record<string, string>>> = { ip: [{ '.id': '*1', dynamic: 'true' }], ipv6: [] };
@@ -157,6 +159,11 @@ export class FakeGateway {
   }
 
   private opnsense(_method: string, url: URL, body: any): Reply {
+    const [, stateId] = url.pathname.match(/^\/api\/diagnostics\/firewall\/del_state\/(.+)$/) ?? [];
+    if (stateId) {
+      this.opnsenseStates = this.opnsenseStates.filter((state) => state.id !== stateId);
+      return { json: { result: 'killed 1 states' } };
+    }
     switch (url.pathname) {
       case '/api/firewall/alias_util/add/openshield_blocked':
         this.alias.add(body.address);
@@ -170,15 +177,20 @@ export class FakeGateway {
         return { json: { status: 'OK\n\n' } };
       case '/api/firewall/filter/search_rule':
         return { json: { total: this.opnsenseRules.length, rows: this.opnsenseRules } };
+      case '/api/diagnostics/firewall/query_states': {
+        const states = this.opnsenseStates.filter((state) => state.ip === body.searchPhrase);
+        return { json: { total: states.length, rows: states.slice(0, body.rowCount) } };
+      }
       case '/api/diagnostics/firewall/kill_states':
-        this.killedStates.push(body.filter);
+        this.killedStates.push(body.filter.replaceAll(':', ''));
         return { json: { result: 'ok', dropped_states: 1 } };
       default:
         return { status: 404 };
     }
   }
 
-  private mikrotik(method: string, url: URL, body: any): Reply {
+  private mikrotik(method: string, url: URL, body: any, headers: Headers): Reply {
+    if (url.pathname.startsWith('/rest/') && !headers.has('authorization')) return { status: 401, json: { error: 401 } };
     if (url.pathname === '/rest/system/resource') return { json: { version: '7.25.3' } };
     const match = url.pathname.match(/^\/rest\/(ip|ipv6)\/firewall\/raw(?:\/(.+))?$/);
     if (!match) return { status: 404 };

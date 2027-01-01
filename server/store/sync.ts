@@ -7,7 +7,7 @@ import type {
 } from '../../src/types/openshield.ts';
 import { syncAdguardLive, syncPiholeLive, syncTechnitiumLive } from '../adapters/dnsAdapters.ts';
 import {
-  mikrotikRestUrl,
+  gatewayStatusRequest,
   reconcileGatewayFirewallRulesLive,
   type FirewallReconciliationSummary,
 } from '../adapters/firewallAdapter.ts';
@@ -251,13 +251,7 @@ export abstract class SyncStore extends EventStore {
     } else if (adapter.kind === 'opnsense-api' || adapter.kind === 'mikrotik-rest') {
       const mikrotik = adapter.kind === 'mikrotik-rest';
       const product = mikrotik ? 'MikroTik' : 'OPNsense';
-      const key = cred.username;
-      const secret = cred.secret;
-      const headers: Record<string, string> = {};
-      if (key && secret) {
-        headers.Authorization = `Basic ${Buffer.from(`${key}:${secret}`).toString('base64')}`;
-      }
-      const url = mikrotik ? `${mikrotikRestUrl(adapter.liveEndpointUrl)}/system/resource` : adapter.liveEndpointUrl;
+      const { url, headers } = gatewayStatusRequest(adapter.kind, adapter.liveEndpointUrl, cred);
       const res = await boundedFetchJson<unknown>(url, {
         headers,
         timeoutMs: adapter.timeoutMs || 5000,

@@ -13,7 +13,8 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { gzipSync } from 'node:zlib';
 import { findFreePort } from '../tests/helpers/testServer.ts';
-import type { ActionExecution } from '../src/types/openshield.ts';
+import { applyFirewallRuleLive, rollbackFirewallRuleLive } from '../server/adapters/firewallAdapter.ts';
+import type { ActionExecution, IntegrationAdapter } from '../src/types/openshield.ts';
 import { ROOT, api, checkBlocks, log, onConsole, onRouter, runCheck, startOpenShield, startVm, waitFor } from './gatewayVm.ts';
 
 const VERSION = process.argv[2] ?? '26.7';
@@ -229,10 +230,36 @@ await runCheck(`OPNsense ${VERSION}`, async () => {
     assert.equal(await addresses(), '');
     log(`Block refused ${why}`);
   };
+  /** The VM has no IPv6 client, so the router itself opens the IPv6 connections that a block must end. */
+  const checkIpv6States = async () => {
+    const [blocked, other] = ['fec0::99', 'fec0::98'];
+    await onRouter('ifconfig vtnet1 inet6 fec0::15/64');
+    await waitFor('IPv6 connections', 30, async () => {
+      for (const ip of [blocked, other]) await onRouter(`echo x | nc -6 -u -w 1 ${ip} 9`);
+      const states = await onRouter('pfctl -ss');
+      return states.includes(blocked) && states.includes(other);
+    });
+    const gateway = {
+      id: 'gw', name: 'OPNsense VM', kind: 'opnsense-api', domain: 'gateway', mode: 'live',
+      liveEndpointUrl: `http://127.0.0.1:${lanPort}/api/core/firmware/status`,
+    } as IntegrationAdapter;
+    const credential = () => ({ username: key, secret });
+    const block = { executionId: 'ipv6', targetIp: blocked, actionType: 'nftables_temp_drop' } as const;
+    const gatewayResults = await applyFirewallRuleLive([gateway], block, credential);
+    assert.equal(gatewayResults[0].status, 'applied', gatewayResults[0].detail);
+    assert.equal(gatewayResults[0].warning, undefined);
+    const states = await onRouter('pfctl -ss');
+    assert(!states.includes(blocked), 'open IPv6 connections of the blocked address must end');
+    assert(states.includes(other), 'IPv6 connections of other addresses must stay');
+    const [removed] = await rollbackFirewallRuleLive([gateway], { ...block, gatewayResults }, credential);
+    assert.equal(removed.status, 'rolled_back', removed.detail);
+    log('Block ended only the open IPv6 connections of its address');
+  };
   await assertRefused('while the rule is disabled');
   await changeBlockRule({ enabled: '1', quick: '0' });
   await assertRefused('while the rule is not quick');
   await changeBlockRule({ quick: '1' });
+  await checkIpv6States();
   await assertRemoved();
 
   await checkBlocks({

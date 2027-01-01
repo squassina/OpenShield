@@ -444,7 +444,9 @@ function blocksOpnsenseAlias(rule: Record<string, unknown>, family: 'ip' | 'ip6'
     ['', 'any'].includes(String(rule.protocol ?? '').toLowerCase()) &&
     String(rule.source_net).split(',').includes(OPNSENSE_ALIAS_NAME) &&
     (!rule.source_not || rule.source_not === '0') &&
-    rule.destination_net === 'any'
+    rule.destination_net === 'any' &&
+    // A schedule turns the rule off without changing `enabled`. The others limit it to some packets.
+    !rule.sched && !rule.tagged && !rule.tos && !rule.prio
   );
 }
 
@@ -465,24 +467,49 @@ async function assertOpnsenseBlockRule(
   }
   if (!res.data.rows.some((rule) => blocksOpnsenseAlias(rule, family))) {
     throw new Error(
-      `OPNsense (${adapter.name}) não tem uma regra ativa que bloqueie ${family === 'ip6' ? 'IPv6' : 'IPv4'} com origem ${OPNSENSE_ALIAS_NAME}, qualquer protocolo, qualquer destino e a opção "Quick" ligada. Crie a regra descrita no manual.`,
+      `OPNsense (${adapter.name}) não tem uma regra ativa que bloqueie ${family === 'ip6' ? 'IPv6' : 'IPv4'} com origem ${OPNSENSE_ALIAS_NAME}, qualquer protocolo, qualquer destino, a opção "Quick" ligada e sem agenda ou outro filtro. Crie a regra descrita no manual.`,
     );
   }
 }
 
 /** Ends open connections, which pf would otherwise keep. Returns a warning if that was not possible. */
-async function killOpnsenseStates(baseUrl: string, headers: Record<string, string>, ip: string): Promise<string | undefined> {
-  let reason: string;
-  try {
-    const res = await boundedFetchJson<{ result?: string }>(`${baseUrl}/api/diagnostics/firewall/kill_states`, {
+async function killOpnsenseStates(
+  baseUrl: string,
+  headers: Record<string, string>,
+  ip: string,
+  family: 'ip' | 'ip6',
+): Promise<string | undefined> {
+  const post = <T>(path: string, body: Record<string, unknown>) =>
+    boundedFetchJson<T>(`${baseUrl}/api/diagnostics/firewall/${path}`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ filter: ip }),
+      body: JSON.stringify(body),
       timeoutMs: 5000,
     });
-    if (res.ok && res.data?.result === 'ok') return undefined;
-    reason = res.ok ? `resposta "${res.data?.result ?? 'vazia'}"` : `HTTP ${res.status}`;
-    if (res.status === 401 || res.status === 403) reason += ', verifique a permissão "Diagnostics: Show States"';
+  // shortcut: ends up to 100 IPv6 connections, one by one. More give a warning. Raise it if that happens in practice.
+  const listStates = () =>
+    post<{ total?: number; rows?: Array<{ id: string }> }>('query_states', { searchPhrase: ip, rowCount: 100 });
+
+  let reason: string;
+  try {
+    let status: number;
+    if (family === 'ip6') {
+      // `kill_states` removes the colons from its filter, so it finds no IPv6 address, or other connections.
+      const open = await listStates();
+      for (const { id } of open.data?.rows ?? []) {
+        await post(`del_state/${id.split('/').map(encodeURIComponent).join('/')}`, {});
+      }
+      const left = open.ok ? await listStates() : open;
+      if (left.ok && left.data?.total === 0) return undefined;
+      status = left.status;
+      reason = left.ok ? `conexões restantes: ${left.data?.total ?? 'resposta vazia'}` : `HTTP ${status}`;
+    } else {
+      const res = await post<{ result?: string }>('kill_states', { filter: ip });
+      if (res.ok && res.data?.result === 'ok') return undefined;
+      status = res.status;
+      reason = res.ok ? `resposta "${res.data?.result ?? 'vazia'}"` : `HTTP ${status}`;
+    }
+    if (status === 401 || status === 403) reason += ', verifique a permissão "Diagnostics: Show States"';
   } catch (err) {
     reason = err instanceof Error ? err.message : 'erro desconhecido';
   }
@@ -537,7 +564,7 @@ async function applyOpnsenseRule(
     gatewayId: adapter.id,
     ruleRef: `opnsense:alias/${OPNSENSE_ALIAS_NAME}:${ip}`,
     detail: `Bloqueio real aplicado em ${adapter.name} (alias ${OPNSENSE_ALIAS_NAME} -> ${ip}) e filtro recarregado.`,
-    warning: await killOpnsenseStates(baseUrl, headers, ip),
+    warning: await killOpnsenseStates(baseUrl, headers, ip, family),
   };
 }
 
@@ -619,7 +646,20 @@ interface MikrotikRule {
 const isMikrotikRuleActive = (rule: MikrotikRule) => rule.disabled !== 'true' && rule.invalid !== 'true';
 
 /** Address of the RouterOS v7 REST API. The saved address can be only the router, or any path on it. */
-export const mikrotikRestUrl = (endpoint: string) => `${new URL(endpoint.trim()).origin}/rest`;
+const mikrotikRestUrl = (endpoint: string) => `${new URL(endpoint.trim()).origin}/rest`;
+
+/** The request that shows if an OPNsense or MikroTik gateway works. Pass no credential for a new destination. */
+export function gatewayStatusRequest(
+  kind: string,
+  endpoint: string,
+  { username, secret }: { username?: string; secret?: string },
+): { url: string; headers: Record<string, string> } {
+  return {
+    url: kind === 'mikrotik-rest' ? `${mikrotikRestUrl(endpoint)}/system/resource` : endpoint,
+    headers:
+      username && secret ? { Authorization: `Basic ${Buffer.from(`${username}:${secret}`).toString('base64')}` } : {},
+  };
+}
 
 /** Calls the table of raw rules. They run before connection tracking, so they also stop open connections. */
 async function mikrotikRaw<T>(

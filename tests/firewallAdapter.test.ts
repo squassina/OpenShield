@@ -260,6 +260,10 @@ describe('OPNsense block', () => {
     ['covers only one protocol', { protocol: 'TCP' }],
     ['covers only one destination', { destination_net: '192.0.2.1' }],
     ['covers every other address', { source_not: '1' }],
+    ['works only at some hours', { sched: 'office' }],
+    ['covers only marked packets', { tagged: 'guest' }],
+    ['covers only one type of service', { tos: 'lowdelay' }],
+    ['covers only one priority', { prio: '0' }],
     ['uses a similar alias', { source_net: 'openshield_blocked_old' }],
   ])('fails without a change when the rule %s', async (_name, change) => {
     opnsense.opnsenseRules = change ? [{ ...opnsense.opnsenseRules[0], ...change }] : [];
@@ -283,6 +287,20 @@ describe('OPNsense block', () => {
     expect((await apply('2001:db8::1')).status).toBe('applied');
     opnsense.opnsenseRules = [{ ...older, action: 'Block', ipprotocol: '', source_not: true, legacy: true }];
     expect((await apply()).status).toBe('failed');
+  });
+
+  it('ends only the open connections of an IPv6 address, or warns', async () => {
+    const other = { id: 'b/1', ip: '2001:db8::2' };
+    const states = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `a${i}/1`, ip: '2001:db8::1' }));
+    opnsense.opnsenseStates = [...states(2), other];
+    expect(await apply('2001:db8::1')).toMatchObject({ status: 'applied', warning: undefined });
+    expect(opnsense.opnsenseStates).toEqual([other]);
+    expect(opnsense.killedStates).toEqual([]);
+
+    opnsense.opnsenseStates = states(101);
+    expect((await apply('2001:db8::1')).warning).toContain('conexões restantes: 1');
+    opnsense.override = (path) => (path.endsWith('/query_states') ? { status: 403, json: {} } : undefined);
+    expect((await apply('2001:db8::1')).warning).toMatch(/HTTP 403.*Show States/);
   });
 
   it.each([

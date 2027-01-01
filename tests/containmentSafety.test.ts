@@ -260,6 +260,25 @@ it('syncs a MikroTik router, and restores a block that it lost', async () => {
   expect(auditTypes(store)).toContain('firewall.reconciled');
 });
 
+it('tests a MikroTik router with the saved credential, but never sends it to another router', async () => {
+  const authorizations: Array<[string, string | null]> = [];
+  network.add('mikrotik', 'http://mikrotik.test');
+  network.add('mikrotik', 'http://other.test');
+  vi.stubGlobal('fetch', (input: string, init?: RequestInit) => {
+    authorizations.push([String(input), new Headers(init?.headers).get('authorization')]);
+    return network.fetch(input, init);
+  });
+  const store = startWith([service('gw-m', 'mikrotik-rest', 'http://mikrotik.test')], []);
+  await store.testAndSwitchIntegrationMode('gw-m', 'live', 'http://mikrotik.test');
+  expect(store.getState().integrations[0].status).toBe('connected');
+  await store.testAndSwitchIntegrationMode('gw-m', 'live', 'http://other.test');
+  expect(store.getState().integrations[0]).toMatchObject({ status: 'unavailable', liveEndpointUrl: 'http://mikrotik.test' });
+  expect(authorizations).toEqual([
+    ['http://mikrotik.test/rest/system/resource', expect.stringMatching(/^Basic /)],
+    ['http://other.test/rest/system/resource', null],
+  ]);
+});
+
 it.each([
   ['openwrt-rpcd', 'http://openwrt.test/ubus'],
   ['opnsense-api', 'http://opnsense.test/api'],

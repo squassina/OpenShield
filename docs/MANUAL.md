@@ -371,7 +371,7 @@ Quando um bloqueio de firewall ou DNS termina (TTL, rollback ou Kill Switch), el
 
 - **OPNsense**: o OpenShield só inclui e retira endereços de um alias. Ele **não cria o alias nem a regra**, e recusa o bloqueio se um deles faltar. Antes de usar bloqueios:
   1. Em *Firewall → Aliases*, crie o alias `openshield_blocked`, do tipo **Host(s)**, sem conteúdo. Esse tipo é salvo na configuração, então o bloqueio continua após reiniciar o OPNsense.
-  2. Em *Firewall → Rules*, crie uma regra sem interface (vale para todas), com ação **Block**, direção **In**, versão IPv4+IPv6, qualquer protocolo, origem `openshield_blocked` e qualquer destino. Mantenha a opção **Quick** ligada (é o padrão): sem ela, uma regra seguinte pode liberar o tráfego, e o OpenShield recusa o bloqueio. Aplique.
+  2. Em *Firewall → Rules*, crie uma regra sem interface (vale para todas), com ação **Block**, direção **In**, versão IPv4+IPv6, qualquer protocolo, origem `openshield_blocked` e qualquer destino. Mantenha a opção **Quick** ligada (é o padrão): sem ela, uma regra seguinte pode liberar o tráfego, e o OpenShield recusa o bloqueio. Ele também recusa uma regra com agenda (*Schedule*) ou que só valha para pacotes com certa marca, prioridade ou TOS. Aplique.
   3. Dê ao usuário da API as permissões `Diagnostics: PF Table IP addresses`, `Firewall: Rules [new]`, `Diagnostics: Show States` e `System: Firmware` (usada na sincronização). A segunda deixa o usuário alterar todas as regras.
 
   Ao bloquear, o OpenShield também encerra as conexões já abertas do endereço. Se isso falhar, por exemplo sem a permissão `Diagnostics: Show States`, o bloqueio vale só para conexões novas, e o detalhe da execução mostra um aviso.
@@ -437,7 +437,7 @@ O script `scripts/check-opnsense.ts` inicia a imagem oficial em uma máquina vir
 - exige que o OpenShield recuse o bloqueio enquanto a regra está desativada ou sem a opção *Quick*;
 - reinicia o OPNsense durante um bloqueio, e exige que ele continue valendo.
 
-A máquina virtual usa HTTP na interface web. O script não verifica HTTPS, IPv6 nem tráfego encaminhado entre redes.
+Em IPv6, o script só confere que o bloqueio encerra as conexões já abertas do endereço, e não as de outros. A máquina virtual usa HTTP na interface web. O script não verifica HTTPS, o descarte de tráfego IPv6 nem tráfego encaminhado entre redes.
 
 ### Verificação com MikroTik real
 

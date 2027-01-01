@@ -1,4 +1,5 @@
 import type { IntegrationAdapter, ServiceProviderMode, WorkspaceState } from '../../src/types/openshield.ts';
+import { gatewayStatusRequest } from '../adapters/firewallAdapter.ts';
 import { boundedFetchJson } from '../adapters/httpClient.ts';
 import { isSameDestination } from '../credentials.ts';
 import { SECRET_FIELD_PATTERN } from './shared.ts';
@@ -217,7 +218,11 @@ export abstract class IntegrationStore extends SyncStore {
 
     const startedAt = Date.now();
     try {
-      const res = await boundedFetchJson(url, { timeoutMs: adapter.timeoutMs || 5000 });
+      const request =
+        adapter.kind === 'mikrotik-rest' || adapter.kind === 'opnsense-api'
+          ? gatewayStatusRequest(adapter.kind, url, moved ? {} : this.getCredential(adapter))
+          : { url, headers: undefined };
+      const res = await boundedFetchJson(request.url, { headers: request.headers, timeoutMs: adapter.timeoutMs || 5000 });
       const latencyMs = Math.max(1, Date.now() - startedAt);
       if (!res.ok) {
         if (moved) {
