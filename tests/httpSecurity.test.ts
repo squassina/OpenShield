@@ -442,4 +442,14 @@ describe('block refusals', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('accepts a request without a body', async () => {
+    const server = await startTestServer();
+    try {
+      const res = await fetch(`${server.url}/api/v1/simulator/node-outage`, { method: 'POST' });
+      expect(res.status).toBe(200);
+    } finally {
+      await server.stop();
+    }
+  });
 });
