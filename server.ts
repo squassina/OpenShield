@@ -48,6 +48,11 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use(express.json({ limit: '1mb' }));
+// Express 5 leaves the body undefined when a request has none; the routes expect an object
+app.use((req, _res, next) => {
+  req.body ??= {};
+  next();
+});
 
 // Track API request telemetry
 app.use('/api', (_req, _res, next) => {
@@ -130,8 +135,9 @@ function startServer() {
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.get('/{*path}', (_req, res) => {
+      // With root, a dot directory in the install path is not refused as a dotfile
+      res.sendFile('index.html', { root: distPath });
     });
     // Only in production: in development, Vite's open sockets would delay every Ctrl+C.
     for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => void shutDown(httpServer));
